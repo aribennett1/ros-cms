@@ -25,6 +25,8 @@ npm run typecheck
 npm run lint
 npm run format:check
 npm run test:rust
+npx playwright install chromium
+npm run test:browser
 npm run lint:rust
 npm run tauri -- build --bundles app
 ```
@@ -47,7 +49,9 @@ Implemented foundations include the Rust episode/series model, shared determinis
 
 Rust adapters contain streamed B2 uploads, ownership/collision checks, server-side copying, Google desktop OAuth, refresh handling, and resumable YouTube/Drive uploads. This code still needs controlled live integration testing. It must not be treated as a fully verified publishing workflow.
 
-Remaining work includes B2 multipart upload/copy and safe downstream cleanup, authenticated Squarespace 7.0 template/field verification and publishing, complete Drive sharing/filename synchronization and YouTube playlist/schedule readiness, and Torah Anytime ingestion/submission/readback. The private script and saved Upload Media page establish `desc`, `date_recorded`, and `schedule_publish`; API timezone semantics and scheduled publication still require verification. Torah Anytime submission is disabled until those are established. No production episodes have been modified.
+Torah Anytime now authenticates with Keychain credentials, automatically ingests the shareable Drive video, waits for import completion, and requires **Submit to Torah Anytime** before creating a lecture and calling `/publish`. Submission snapshots, upload/lecture IDs, retry checkpoints, duplicate prevention, and post-authorization change indicators are persisted. Scheduled submissions require matching remote timestamp readback before `/publish`. No production episodes have been modified; the workflow is tested with mocked HTTP and still needs controlled live verification.
+
+Remaining work includes B2 multipart upload/copy and safe downstream cleanup, authenticated Squarespace 7.0 template/field verification and publishing, Drive filename synchronization, YouTube playlist/schedule readiness, and live verification of Torah Anytime ingestion and native scheduling. See [setup.md](setup.md) for account and series configuration.
 
 ## Local data and generated files
 

@@ -42,3 +42,22 @@ pub fn configured() -> Vec<String> {
         .map(|s| (*s).into())
         .collect()
 }
+
+pub trait CredentialStore: Send + Sync {
+    fn read(&self, name: &str) -> Result<Option<String>>;
+    fn write(&self, name: &str, value: &str) -> Result<()>;
+}
+
+pub struct Keychain;
+impl CredentialStore for Keychain {
+    fn read(&self, name: &str) -> Result<Option<String>> {
+        match entry(name)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("Cannot read macOS Keychain. Unlock it and try again.".into()),
+        }
+    }
+    fn write(&self, name: &str, value: &str) -> Result<()> {
+        set(name, value)
+    }
+}

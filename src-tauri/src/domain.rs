@@ -132,6 +132,8 @@ pub struct Episode {
     pub remote: BTreeMap<String, Resource>,
     pub operations: BTreeMap<String, Operation>,
     pub submitted: Option<serde_json::Value>,
+    #[serde(default)]
+    pub torah_submission: Option<TorahSubmission>,
 }
 impl Episode {
     pub fn new(series: &str, number: Option<u32>, timezone: &str) -> Result<Self> {
@@ -162,6 +164,7 @@ impl Episode {
             remote: BTreeMap::new(),
             operations: BTreeMap::new(),
             submitted: None,
+            torah_submission: None,
         })
     }
 }
@@ -187,6 +190,7 @@ pub struct EpisodeView {
     #[ts(flatten)]
     pub episode: Episode,
     pub computed: Derived,
+    pub torah: TorahPreview,
 }
 pub fn slug(value: &str) -> String {
     value
@@ -298,6 +302,7 @@ pub fn derive(e: &Episode, s: &Settings) -> Derived {
 pub fn view(e: Episode, s: &Settings) -> EpisodeView {
     let computed = derive(&e, s);
     EpisodeView {
+        torah: torah_preview(&e, s),
         episode: e,
         computed,
     }
@@ -363,5 +368,213 @@ mod tests {
         e.title = "Changed".into();
         assert_eq!(derive(&e, &s).description, "Custom\nMultiline");
         assert_eq!(derive(&e, &s).slug, "custom");
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[ts(export, export_to = "../../src/types/")]
+pub struct TorahConfig {
+    pub speaker: i64,
+    pub category: i64,
+    pub subcategory: Option<i64>,
+    pub language: i64,
+    pub projects: Vec<i64>,
+    pub should_apply_watermark: bool,
+    pub should_be_hd: bool,
+    pub should_skip_intro: bool,
+}
+impl Default for TorahConfig {
+    fn default() -> Self {
+        Self {
+            speaker: 0,
+            category: 0,
+            subcategory: None,
+            language: 1,
+            projects: vec![1],
+            should_apply_watermark: true,
+            should_be_hd: false,
+            should_skip_intro: false,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct TorahSnapshot {
+    pub title: String,
+    pub description: String,
+    pub publication: Option<String>,
+    pub recorded_at: Option<String>,
+    pub timezone: String,
+    pub config: TorahConfig,
+    pub upload_id: String,
+    pub drive_video_id: String,
+    pub thumbnail: Media,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct TorahSubmission {
+    pub snapshot: TorahSnapshot,
+    pub stage: String,
+    pub lecture_id: Option<String>,
+    pub requested_at: String,
+    pub submitted_at: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct TorahPreview {
+    pub ready: bool,
+    pub reasons: Vec<String>,
+    pub changed_fields: Vec<String>,
+    pub title: String,
+    pub description: String,
+    pub publication: Option<String>,
+    pub stage: String,
+    pub lecture_id: Option<String>,
+}
+
+pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
+    if !s.series[&e.series].enabled.iter().any(|p| p == "torah") {
+        return Err("Torah Anytime is disabled for this series.".into());
+    }
+    if e.title.trim().is_empty() {
+        return Err("Enter an episode title.".into());
+    }
+    let config: TorahConfig = serde_json::from_str(&s.series[&e.series].torah_config)
+        .map_err(|_| "Configure Torah Anytime speaker/category JSON in Settings.")?;
+    if config.speaker <= 0
+        || config.category <= 0
+        || config.language <= 0
+        || config.projects.is_empty()
+        || config.projects.iter().any(|v| *v <= 0)
+    {
+        return Err("Set valid speaker, category, language, and project identifiers in Torah Anytime configuration.".into());
+    }
+    if !e.date.is_empty() && e.publish_at.is_none() {
+        return Err("Choose a valid publication date, time, and timezone.".into());
+    }
+    let video = e
+        .remote
+        .get("driveVideo")
+        .filter(|r| r.verified && r.shared)
+        .ok_or("Wait for the Google Drive video and sharing verification.")?;
+    if e.media
+        .get("video")
+        .is_some_and(|media| media.identity != video.identity)
+    {
+        return Err("Wait for the selected replacement video to finish uploading to Drive.".into());
+    }
+    if let Some(when) = &e.publish_at {
+        if chrono::DateTime::parse_from_rfc3339(when)
+            .map(|time| time.timestamp() <= Utc::now().timestamp())
+            .unwrap_or(true)
+        {
+            return Err("Choose a future native publication time, or clear the date to submit for immediate processing.".into());
+        }
+    }
+    let upload = e
+        .remote
+        .get("torahUpload")
+        .filter(|r| r.verified && r.identity == video.id)
+        .ok_or("Wait for Torah Anytime to finish importing the Drive video.")?;
+    let thumbnail = e
+        .media
+        .get("thumbnail")
+        .ok_or("Select a thumbnail before submitting.")?
+        .clone();
+    let thumb = e
+        .remote
+        .get("driveThumbnail")
+        .filter(|r| r.verified && r.identity == thumbnail.identity)
+        .ok_or("Wait for the Drive thumbnail upload.")?;
+    if thumb.id.is_empty() {
+        return Err("The Drive thumbnail has no remote identifier.".into());
+    }
+    let recorded_at = publication(&e.recorded_date, &e.recorded_time, &e.timezone)?;
+    if e.recorded_date.is_empty() != e.recorded_time.is_empty() {
+        return Err("Set both recorded date and recorded time, or leave both empty.".into());
+    }
+    let d = derive(e, s);
+    Ok(TorahSnapshot {
+        title: d.title,
+        description: d.description,
+        publication: e.publish_at.clone(),
+        recorded_at,
+        timezone: e.timezone.clone(),
+        config,
+        upload_id: upload.id.clone(),
+        drive_video_id: video.id.clone(),
+        thumbnail,
+    })
+}
+pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
+    let d = derive(e, s);
+    let snapshot = torah_snapshot(e, s);
+    let mut reasons = Vec::new();
+    if let Err(error) = &snapshot {
+        reasons.push(error.clone())
+    }
+    let mut changes = Vec::new();
+    if let Some(submission) = &e.torah_submission {
+        let old = &submission.snapshot;
+        for (field, changed) in [
+            ("title", d.title != old.title),
+            ("description", d.description != old.description),
+            ("publication", e.publish_at != old.publication),
+            ("timezone", e.timezone != old.timezone),
+            (
+                "video",
+                e.remote.get("driveVideo").map(|r| &r.id) != Some(&old.drive_video_id),
+            ),
+            (
+                "thumbnail",
+                e.media.get("thumbnail").map(|m| &m.identity) != Some(&old.thumbnail.identity),
+            ),
+            (
+                "recorded time",
+                publication(&e.recorded_date, &e.recorded_time, &e.timezone)
+                    .ok()
+                    .flatten()
+                    != old.recorded_at,
+            ),
+            (
+                "configuration",
+                serde_json::from_str::<TorahConfig>(&s.series[&e.series].torah_config)
+                    .ok()
+                    .as_ref()
+                    != Some(&old.config),
+            ),
+        ] {
+            if changed {
+                changes.push(field.into())
+            }
+        }
+        reasons.push(if submission.stage=="Submitted"{"This episode has already been submitted."}else{"A submission is already authorized. Resume its existing operation instead of submitting again."}.into());
+    }
+    TorahPreview {
+        ready: reasons.is_empty(),
+        reasons,
+        changed_fields: changes,
+        title: d.title,
+        description: d.description,
+        publication: e.publish_at.clone(),
+        stage: e
+            .torah_submission
+            .as_ref()
+            .map(|s| s.stage.clone())
+            .unwrap_or_else(|| {
+                if e.remote.get("torahUpload").is_some_and(|r| r.verified) {
+                    "Ready for review".into()
+                } else {
+                    "Waiting for ingestion".into()
+                }
+            }),
+        lecture_id: e
+            .torah_submission
+            .as_ref()
+            .and_then(|s| s.lecture_id.clone()),
     }
 }

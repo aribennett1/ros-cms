@@ -27,6 +27,8 @@ jobs:
       - run: npm run test:rust
       - run: npm run lint
       - run: npm run build
+      - run: npx playwright install chromium
+      - run: npm run test:browser
       - run: npm run tauri -- build --target aarch64-apple-darwin --bundles app
       - name: Archive app
         run: ditto -c -k --sequesterRsrc --keepParent 'src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Orlofsky Publishing Studio.app' Orlofsky-Publishing-Studio-macos-arm64.zip

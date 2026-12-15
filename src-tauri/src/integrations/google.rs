@@ -27,14 +27,17 @@ pub async fn connect(state: &AppState, account: &str) -> Result<String> {
     if settings.google_client_id.trim().is_empty() {
         return Err("Save a Desktop OAuth client ID first".into());
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind("localhost:0")
         .await
         .map_err(|_| "Cannot open OAuth loopback callback")?;
-    let port = listener
+    let address = listener
         .local_addr()
-        .map_err(|_| "Cannot read OAuth callback address")?
-        .port();
-    let redirect = format!("http://127.0.0.1:{port}/oauth");
+        .map_err(|_| "Cannot read OAuth callback address")?;
+    if !address.ip().is_loopback() {
+        return Err("OAuth callback must bind to a loopback address".into());
+    }
+    let port = address.port();
+    let redirect = format!("http://localhost:{port}/oauth");
     let verifier = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -77,7 +80,7 @@ pub async fn connect(state: &AppState, account: &str) -> Result<String> {
         .split_whitespace()
         .nth(1)
         .ok_or("Invalid OAuth callback")?;
-    let callback = url::Url::parse(&format!("http://127.0.0.1:{port}{path}"))
+    let callback = url::Url::parse(&format!("http://localhost:{port}{path}"))
         .map_err(|_| "Invalid OAuth callback")?;
     let params: std::collections::HashMap<_, _> = callback.query_pairs().into_owned().collect();
     if callback.path() != "/oauth" || params.get("state") != Some(&csrf) {
@@ -536,5 +539,47 @@ pub async fn thumbnail(state: &AppState, e: &Episode) -> Outcome<()> {
             .await,
     )
     .await?;
+    Ok(())
+}
+
+pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
+    let resource = e
+        .remote
+        .get("driveVideo")
+        .ok_or_else(|| Failure::permanent("Wait for the Drive video upload."))?;
+    let base = format!(
+        "https://www.googleapis.com/drive/v3/files/{}/permissions",
+        urlencoding::encode(&resource.id)
+    );
+    let get = format!("{base}?fields=permissions(type,role)");
+    let data = json_request(state, "drive", reqwest::Method::GET, &get, None).await?;
+    let shared = |data: &Value| {
+        data["permissions"].as_array().is_some_and(|ps| {
+            ps.iter()
+                .any(|p| p["type"] == "anyone" && p["role"] == "reader")
+        })
+    };
+    if !shared(&data) {
+        json_request(
+            state,
+            "drive",
+            reqwest::Method::POST,
+            &base,
+            Some(json!({"type":"anyone","role":"reader","allowFileDiscovery":false})),
+        )
+        .await?;
+    }
+    let verified = json_request(state, "drive", reqwest::Method::GET, &get, None).await?;
+    if !shared(&verified) {
+        return Err(Failure::transient("Drive sharing has not been verified."));
+    }
+    state.db.update(&e.id, |e| {
+        if let Some(current) = e.remote.get_mut("driveVideo") {
+            if current.id == resource.id {
+                current.shared = true;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
 }

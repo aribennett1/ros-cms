@@ -4,5 +4,7 @@ import type { Derived } from "./Derived";
 import type { Media } from "./Media";
 import type { Operation } from "./Operation";
 import type { Resource } from "./Resource";
+import type { TorahPreview } from "./TorahPreview";
+import type { TorahSubmission } from "./TorahSubmission";
 
-export type EpisodeView = { computed: Derived, id: string, series: string, title: string, number: number | null, parsha: string, year: number, date: string, time: string, timezone: string, recordedDate: string, recordedTime: string, publishAt: string | null, sponsorship: string, descriptionOverride: string | null, slugOverride: string | null, createdAt: string, updatedAt: string, revision: number, media: { [key in string]?: Media }, remote: { [key in string]?: Resource }, operations: { [key in string]?: Operation }, submitted: JsonValue | null, };
+export type EpisodeView = { computed: Derived, torah: TorahPreview, id: string, series: string, title: string, number: number | null, parsha: string, year: number, date: string, time: string, timezone: string, recordedDate: string, recordedTime: string, publishAt: string | null, sponsorship: string, descriptionOverride: string | null, slugOverride: string | null, createdAt: string, updatedAt: string, revision: number, media: { [key in string]?: Media }, remote: { [key in string]?: Resource }, operations: { [key in string]?: Operation }, submitted: JsonValue | null, torahSubmission: TorahSubmission | null, };

@@ -1,6 +1,6 @@
 use crate::{domain::*, storage::Database};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,30 +23,7 @@ pub struct Job {
 impl Database {
     pub fn queue(&self, e: &Episode, operation: &str, fingerprint: String) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
-        if e.operations
-            .get(operation)
-            .is_some_and(|op| op.fingerprint == fingerprint)
-        {
-            return Ok(());
-        }
-        let job = Job {
-            id: uuid::Uuid::new_v4().to_string(),
-            episode_id: e.id.clone(),
-            operation: operation.into(),
-            fingerprint,
-            state: "Pending".into(),
-            attempts: 0,
-            next_attempt: Utc::now().timestamp(),
-            progress: 0.,
-            message: String::new(),
-            session: None,
-            offset: 0,
-            initiating: false,
-            result: None,
-            media_identity: None,
-        };
-        c.execute("INSERT INTO jobs(id,episode_id,operation,fingerprint,state,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(episode_id,operation,fingerprint) DO UPDATE SET id=excluded.id,state='Pending',attempts=0,next_attempt=0,document=excluded.document WHERE jobs.state IN ('Completed','Cancelled')",params![job.id,job.episode_id,job.operation,job.fingerprint,job.state,serde_json::to_string(&job).map_err(|_|"Invalid job")?]).map_err(|_|"Cannot queue operation")?;
-        Ok(())
+        enqueue(&c, e, operation, fingerprint)
     }
     pub fn save_job(&self, job: &Job) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
@@ -65,7 +42,7 @@ impl Database {
     }
     pub fn claim(&self) -> Result<Option<Job>> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
-        let text:Option<String>=c.query_row("SELECT document FROM jobs j WHERE state='Pending' AND next_attempt<=?1 AND NOT EXISTS (SELECT 1 FROM jobs running WHERE running.episode_id=j.episode_id AND (CASE WHEN running.operation IN ('audio','audioRename') THEN 'backblaze' WHEN running.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE running.operation END)=(CASE WHEN j.operation IN ('audio','audioRename') THEN 'backblaze' WHEN j.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE j.operation END) AND running.state='Running' ) ORDER BY rowid LIMIT 1",[Utc::now().timestamp()],|r|r.get(0)).optional().map_err(|_|"Cannot read job queue")?;
+        let text:Option<String>=c.query_row("SELECT document FROM jobs j WHERE state='Pending' AND next_attempt<=?1 AND NOT EXISTS (SELECT 1 FROM jobs running WHERE running.episode_id=j.episode_id AND (CASE WHEN running.operation IN ('audio','audioRename') THEN 'backblaze' WHEN running.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN running.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE running.operation END)=(CASE WHEN j.operation IN ('audio','audioRename') THEN 'backblaze' WHEN j.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN j.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE j.operation END) AND running.state='Running' ) ORDER BY rowid LIMIT 1",[Utc::now().timestamp()],|r|r.get(0)).optional().map_err(|_|"Cannot read job queue")?;
         let Some(text) = text else { return Ok(None) };
         let mut job: Job = serde_json::from_str(&text).map_err(|_| "Invalid saved job")?;
         job.state = "Running".into();
@@ -92,6 +69,24 @@ impl Database {
         drop(query);
         for raw in all {
             let mut job: Job = serde_json::from_str(&raw).map_err(|_| "Invalid saved job")?;
+            if job.operation == "torahSubmit" && job.initiating {
+                let episode: String = c
+                    .query_row(
+                        "SELECT document FROM episodes WHERE id=?1",
+                        [&job.episode_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| "Cannot reconcile submission")?;
+                let episode: Episode =
+                    serde_json::from_str(&episode).map_err(|_| "Invalid saved episode")?;
+                if episode
+                    .torah_submission
+                    .as_ref()
+                    .is_some_and(|s| s.stage == "Lecture created" || s.stage == "Submitted")
+                {
+                    job.initiating = false;
+                }
+            }
             job.state = if job.initiating && job.session.is_none() && job.result.is_none() {
                 "Review required"
             } else {
@@ -146,13 +141,23 @@ pub struct Failure {
     pub message: String,
     pub retryable: bool,
     pub ambiguous: bool,
+    pub waiting: bool,
 }
 impl Failure {
+    pub fn waiting(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            ambiguous: false,
+            waiting: true,
+        }
+    }
     pub fn permanent(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: false,
             ambiguous: false,
+            waiting: false,
         }
     }
     pub fn transient(message: impl Into<String>) -> Self {
@@ -160,6 +165,7 @@ impl Failure {
             message: message.into(),
             retryable: true,
             ambiguous: false,
+            waiting: false,
         }
     }
     pub fn uncertain(message: impl Into<String>) -> Self {
@@ -167,6 +173,7 @@ impl Failure {
             message: message.into(),
             retryable: false,
             ambiguous: true,
+            waiting: false,
         }
     }
 }
@@ -183,6 +190,12 @@ pub fn complete(job: &mut Job, outcome: std::result::Result<(), Failure>) {
             job.message.clear();
         }
         Err(error) => {
+            if error.waiting {
+                job.state = "Pending".into();
+                job.next_attempt = Utc::now().timestamp() + 15;
+                job.message = error.message;
+                return;
+            }
             job.attempts += 1;
             job.message = error.message;
             if error.ambiguous {
@@ -275,4 +288,36 @@ mod regression_tests {
         assert!(db.claim().unwrap().is_some());
         assert!(db.claim().unwrap().is_none());
     }
+}
+
+pub(crate) fn enqueue(
+    c: &Connection,
+    e: &Episode,
+    operation: &str,
+    fingerprint: String,
+) -> Result<()> {
+    if e.operations
+        .get(operation)
+        .is_some_and(|op| op.fingerprint == fingerprint)
+    {
+        return Ok(());
+    }
+    let job = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        episode_id: e.id.clone(),
+        operation: operation.into(),
+        fingerprint,
+        state: "Pending".into(),
+        attempts: 0,
+        next_attempt: Utc::now().timestamp(),
+        progress: 0.,
+        message: String::new(),
+        session: None,
+        offset: 0,
+        initiating: false,
+        result: None,
+        media_identity: None,
+    };
+    c.execute("INSERT INTO jobs(id,episode_id,operation,fingerprint,state,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(episode_id,operation,fingerprint) DO UPDATE SET id=excluded.id,state='Pending',attempts=0,next_attempt=0,document=excluded.document WHERE jobs.state IN ('Completed','Cancelled')",params![job.id,job.episode_id,job.operation,job.fingerprint,job.state,serde_json::to_string(&job).map_err(|_|"Invalid job")?]).map_err(|_|"Cannot queue operation")?;
+    Ok(())
 }

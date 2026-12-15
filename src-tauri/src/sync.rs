@@ -1,6 +1,6 @@
 use crate::{
     domain::*,
-    integrations::{backblaze, google},
+    integrations::{backblaze, google, torah_workflow},
     jobs::{complete, Failure, Job},
     AppState,
 };
@@ -11,6 +11,8 @@ use tauri::Emitter;
 fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
+        "driveVideoSharing" | "torahIngest" => e.remote.get("driveVideo").map(|r| r.id.clone()),
+        "torahSubmit" => torah_workflow::submission_fingerprint(e),
         "audio" => e.media.get("audio").map(|m| m.identity.clone()),
         "audioRename" => e
             .remote
@@ -38,7 +40,7 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
         _ => None,
     }
 }
-pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
+pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static str> {
     let mut ops = vec![];
     let enabled = &s.series[&e.series].enabled;
     for (op, kind, platform) in [
@@ -74,7 +76,23 @@ pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
             ops.push("youtubeThumbnail");
         }
     }
-    for op in ops {
+    if enabled.iter().any(|p| p == "torah") {
+        if let Some(video) = e.remote.get("driveVideo").filter(|r| r.verified) {
+            if !video.shared {
+                ops.push("driveVideoSharing");
+            } else if !e
+                .remote
+                .get("torahUpload")
+                .is_some_and(|r| r.verified && r.identity == video.id)
+            {
+                ops.push("torahIngest");
+            }
+        }
+    }
+    ops
+}
+pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
+    for op in automatic_operations(e, s) {
         if let Some(fp) = current_fingerprint(e, s, op) {
             state.db.cancel_pending(&e.id, op, &fp)?;
             state.db.queue(e, op, fp)?;
@@ -82,6 +100,7 @@ pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
     }
     Ok(())
 }
+
 pub async fn worker(state: Arc<AppState>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     loop {
@@ -127,10 +146,13 @@ async fn run(state: Arc<AppState>, mut job: Job) {
                     && !stale
                 {
                     "Scheduled"
+                } else if job.operation == "torahSubmit" {
+                    "Submitted"
                 } else {
                     "Synchronized"
                 }
             }
+            "Pending" if job.attempts == 0 && !job.message.is_empty() => "Waiting",
             "Pending" => "Changes pending",
             other => other,
         }
@@ -200,6 +222,9 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
                 Ok(())
             })?;
         }
+        "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
+        "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
+        "torahSubmit" => torah_workflow::submit(&state.torah, &state.db, job, &e).await?,
         "youtubeMetadata" => {
             let confirmed = google::metadata(&state, &e).await?;
             job.result = Some(json!({"publishAt":confirmed}));

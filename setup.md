@@ -16,7 +16,7 @@ Keep real credentials out of this file, Git, screenshots, and issue reports. `do
 4. Create an OAuth client with application type **Desktop app**. Do not choose Web application or a service account. Copy its client ID and client secret; if downloading its JSON file, keep that file outside this repository.
 5. In the app's Settings, paste the client ID into **Desktop OAuth client ID**. This field saves automatically. Paste the client secret into **Google desktop client secret** and click **Save to Keychain**.
 
-A desktop client uses a temporary `http://127.0.0.1:<port>/oauth` callback. You do not configure a public callback server or a static website origin. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+A desktop client uses a temporary `http://localhost:<port>/oauth` callback. You do not configure a public callback server or a static website origin. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
 
 ### Connect the accounts
 
@@ -79,20 +79,29 @@ For that investigation:
 
 Do not paste a complete Copy as cURL command, cookie export, or network capture into Git or this document. There is no automatic browser-cookie import yet. Sessions expire and may need replacement; Keychain storage does not make a session permanent. Existing post templates, sponsorship locations, podcast fields, and native schedules still need verification against unpublished test drafts.
 
-## 4. Torah Anytime — credentials can be stored; submission is disabled
+## 4. Torah Anytime — automatic ingestion and explicit submission
 
-The planned adapter will reuse the existing script's email/password login and save its resulting API token in Keychain. The current Settings controls store your credentials only; login, ingestion, and submission are not yet wired up.
+The adapter uses the existing script's email/password login: `POST https://api.torahanytime.com/login` with `email`, `password`, and `base_url: https://torahanytime.com`. It saves the returned bearer token in Keychain and uses it for authenticated requests. The Drive video is ingested automatically; lecture creation and final publication require an explicit Submit click.
 
 1. Use the credentials for the Torah Anytime account that has the existing speaker/upload permissions. They are the credentials used by the private publishing workflow, not Google OAuth tokens.
-2. Enter **Email** and **Password** under Settings → **Torah Anytime**, clicking **Save to Keychain** for each.
+2. Enter **Username (email)** and **Password** under Settings → **Torah Anytime**, clicking **Save to Keychain** for each. Changing either removes the old saved session. Click **Sign in & test connection**: the app obtains a token and makes the read-only `GET /uploads` request. A successful result verifies login and upload-list access without creating a lecture.
 3. Keep the private `docs/tatScript.gs` local for adapter development. Do not copy its credentials into source code or commit the script.
 4. Speaker/category configuration belongs in the appropriate series's **Torah Anytime configuration (JSON)**, without passwords or tokens. Use existing workflow identifiers; do not guess them.
 
-The saved Upload Media page confirms `desc`, `date_recorded`, and `schedule_publish`. Server timezone conversion, the final submission payload, and native scheduling remain unverified. **Submit to Torah Anytime** therefore stays disabled. Preparing an episode must never submit it automatically.
+5. In **Torah Anytime configuration (JSON)**, enter the real numeric `speaker` and `category` identifiers. Optional fields are `subcategory`, `language` (default 1), `projects` (default `[1]`), `shouldApplyWatermark` (default true), `shouldBeHd` (default false), and `shouldSkipIntro` (default false).
+6. Select the video and thumbnail. After the Drive video upload completes, the app enables anyone-with-link reader access for that video (required by the ingestion service), verifies sharing, and automatically calls `POST /uploads/url-fetch` with a direct-download Drive link. Its stable upload name is based on the episode and Drive file IDs, so title edits do not restart ingestion. No lecture is created at this stage. The thumbnail is sent as the script's `FILE_photo` payload at lecture creation; it is not made public automatically.
+7. Wait for the ingestion status to become complete, review the Torah Anytime panel, then click **Submit to Torah Anytime**. The backend freezes the reviewed metadata, calls `POST /admin/lectures`, saves its returned lecture ID, and calls `POST /uploads/{uploadId}/publish` with that ID and the processing flags. Both final calls require this explicit authorization.
+8. Changes after the click are indicated but do not replace the saved snapshot or trigger resubmission. If the second call is rejected definitively, **Retry operation** resumes with the saved lecture ID. An uncertain write response requires remote review; it is not blindly repeated. Do not delete staged Drive files while ingestion is underway.
+
+Tokens stay in the Rust backend and Keychain; no token is returned to the frontend. If a token includes JWT expiry information, the backend uses it to renew before expiry. Otherwise it reuses the token until the API rejects it with HTTP 401, then logs in and retries the read-only request once. Repeated rejection stops with an actionable error. HTTP 403 reports a permission problem rather than repeatedly logging in. **Forget saved session** removes just the token; forget the email/password fields too to remove saved login credentials.
+
+The supplied private script contains no usable password, so no live login has been performed during development. Enter the password in the app, not in chat or a committed file. The authentication flow has local mocked-HTTP tests.
+
+The saved Upload Media page confirms `desc`, `date_recorded`, and `schedule_publish`. The app sends the canonical UTC timestamp as `schedule_publish` when a date is set. It requires a matching timestamp from the lecture readback before calling `/publish`; if the server omits or changes it, submission stops with the saved lecture ID for review. These native scheduling semantics still need live verification. With no date set, the preview explicitly indicates immediate processing. No local publication scheduler is substituted.
 
 ## Before selecting media
 
-The job system starts eligible uploads automatically after media selection. Configure accounts and controlled test destinations first; there is no general Publish button protecting you from an upload. Test connection buttons verify account access, not the complete publishing workflow. The code has not yet been verified against live test resources end to end.
+The job system starts eligible uploads automatically after media selection. Configure accounts and controlled test destinations first; there is no general Publish button protecting you from an upload. Test connection buttons verify account access, not the complete publishing workflow. The code has mocked-HTTP workflow tests, but has not yet been verified against live test resources end to end.
 
 For the first integration verification, use uniquely named B2 test objects, private YouTube test videos, and disposable Drive staging files. Leave existing production episodes alone. The app retains old audio versions and does not automatically delete existing YouTube videos or Drive staging files.
 

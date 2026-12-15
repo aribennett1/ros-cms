@@ -1,0 +1,192 @@
+import { test, expect } from "@playwright/test";
+
+async function desktopFixture(page, ready = true) {
+  await page.addInitScript(
+    ({ ready }) => {
+      const now = "2026-12-15T00:00:00Z";
+      const series = Object.fromEntries(
+        ["main", "parsha", "qa"].map((id) => [
+          id,
+          {
+            name:
+              id === "main"
+                ? "The Rabbi Orlofsky Show"
+                : id === "parsha"
+                  ? "Parsha in Five"
+                  : "Q&A",
+            short: id,
+            color: "#416c55",
+            bucket: "fixture",
+            directory: "",
+            prefix: "https://example.invalid/",
+            descriptionTemplate: "",
+            collectionId: "",
+            templateId: "",
+            playlistId: "",
+            driveFolder: "",
+            torahConfig: '{"speaker":44,"category":5}',
+            sponsorship: id === "main",
+            enabled: ["torah"],
+          },
+        ]),
+      );
+      const settings = {
+        googleClientId: "",
+        driveFolder: "",
+        timezone: "America/New_York",
+        series,
+        accounts: {},
+      };
+      const e = {
+        id: "episode-1",
+        series: "main",
+        title: "Reviewed episode",
+        number: 1,
+        parsha: "",
+        year: 2026,
+        date: "",
+        time: "20:00",
+        timezone: "America/New_York",
+        recordedDate: "",
+        recordedTime: "",
+        publishAt: null,
+        sponsorship: "",
+        descriptionOverride: null,
+        slugOverride: null,
+        createdAt: now,
+        updatedAt: now,
+        revision: 0,
+        media: {},
+        remote: { torahUpload: { id: "7", verified: ready } },
+        operations: {},
+        submitted: null,
+        torahSubmission: null,
+        computed: {
+          title: "Reviewed episode",
+          slug: "1",
+          filename: "episode.mp3",
+          objectName: "episode.mp3",
+          description: "First line\nSecond line",
+          audioUrl: "",
+          suggestedAudioUrl: "https://example.invalid/episode.mp3",
+          youtubeUrl: "",
+          scheduleError: null,
+        },
+        torah: {
+          ready,
+          reasons: ready
+            ? []
+            : ["Wait for Torah Anytime to finish importing the Drive video."],
+          changedFields: [],
+          title: "Reviewed episode",
+          description: "First line\nSecond line",
+          publication: null,
+          stage: ready ? "Ready for review" : "Waiting for ingestion",
+          lectureId: null,
+        },
+      };
+      const calls = [];
+      let authorized = false;
+      Object.assign(window, {
+        isTauri: true,
+        __ipcCalls: calls,
+        __TAURI_INTERNALS__: {
+          transformCallback: () => 1,
+          invoke: async (command, args) => {
+            calls.push(command);
+            let result;
+            if (command === "plugin:event|listen") result = 1;
+            else if (command === "list_episodes") result = [e];
+            else if (command === "get_settings") result = settings;
+            else if (command === "update_episode") {
+              Object.assign(e, args.patch);
+              e.computed.title = e.title;
+              e.torah.title = e.title;
+              if (authorized) e.torah.changedFields = ["title"];
+              result = e;
+            } else if (command === "submit_torah") {
+              if (authorized) throw new Error("Duplicate submission");
+              authorized = true;
+              e.torahSubmission = {
+                snapshot: {
+                  title: e.torah.title,
+                  description: e.torah.description,
+                  publication: null,
+                },
+                stage: "Authorized",
+              };
+              e.torah.ready = false;
+              e.torah.stage = "Authorized";
+              e.torah.reasons = ["A submission is already authorized."];
+              result = e;
+            } else throw new Error("Unexpected command " + command);
+            return JSON.parse(JSON.stringify(result));
+          },
+        },
+      });
+    },
+    { ready },
+  );
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Reviewed episode", exact: true })
+    .click();
+}
+
+test("only Submit authorizes the final workflow, and it cannot be double-clicked", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.locator('[data-field="title"]').fill("Latest reviewed title");
+  await expect(
+    page.getByRole("heading", { name: "Latest reviewed title", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(0);
+  const submit = page.getByRole("button", {
+    name: "Submit to Torah Anytime",
+    exact: true,
+  });
+  await expect(submit).toBeEnabled();
+  await submit.evaluate((button: HTMLButtonElement) => {
+    button.click();
+    button.click();
+  });
+  await expect(submit).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(1);
+  await page.locator('[data-field="title"]').fill("Changed after click");
+  await expect(
+    page.getByText("Changes after authorization: title.", { exact: false }),
+  ).toBeVisible();
+  await expect(page.locator("#submission-preview .preview")).toContainText(
+    "Latest reviewed title",
+  );
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(1);
+});
+test("Submit stays disabled while ingestion is incomplete", async ({
+  page,
+}) => {
+  await desktopFixture(page, false);
+  await expect(
+    page.getByRole("button", { name: "Submit to Torah Anytime", exact: true }),
+  ).toBeDisabled();
+  await expect(page.locator("#submission-preview")).toContainText(
+    "finish importing",
+  );
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(0);
+});

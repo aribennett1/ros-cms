@@ -15,6 +15,7 @@ pub struct AppState {
     http: reqwest::Client,
     handle: tauri::AppHandle,
     google_lock: tokio::sync::Mutex<()>,
+    torah: integrations::torah_anytime::TorahAnytime,
     cancelled: tokio::sync::Mutex<HashSet<String>>,
 }
 #[tauri::command]
@@ -165,7 +166,14 @@ fn credential_status() -> Vec<String> {
     auth::configured()
 }
 #[tauri::command]
-async fn save_credential(name: String, value: String) -> Result<()> {
+async fn save_credential(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    value: String,
+) -> Result<()> {
+    if name.starts_with("torah-") {
+        return state.torah.save_credential(&name, &value).await;
+    }
     tauri::async_runtime::spawn_blocking(move || auth::set(&name, &value))
         .await
         .map_err(|_| "Credential operation failed")?
@@ -183,7 +191,16 @@ async fn connect_google(state: State<'_, Arc<AppState>>, account: String) -> Res
 }
 #[tauri::command]
 async fn test_connection(state: State<'_, Arc<AppState>>, platform: String) -> Result<String> {
-    match platform.as_str(){"youtube"|"drive"=>integrations::google::test(&state,&platform).await.map_err(|e|e.message),"backblaze"=>{integrations::backblaze::test(&state,&state.db.settings()?.series["main"].bucket).await.map_err(|e|e.message)?;Ok("Backblaze authorization verified".into())},_=>Err("This integration requires authenticated endpoint verification before connection testing".into())}
+    match platform.as_str(){"torah"=>state.torah.test_connection().await,"youtube"|"drive"=>integrations::google::test(&state,&platform).await.map_err(|e|e.message),"backblaze"=>{integrations::backblaze::test(&state,&state.db.settings()?.series["main"].bucket).await.map_err(|e|e.message)?;Ok("Backblaze authorization verified".into())},_=>Err("This integration requires authenticated endpoint verification before connection testing".into())}
+}
+#[tauri::command]
+fn submit_torah(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeView> {
+    auth::get("torah-email")?;
+    auth::get("torah-password")?;
+    let settings = state.db.settings()?;
+    state.db.authorize_torah(&id, &settings)?;
+    let _ = state.handle.emit("episode-changed", &id);
+    Ok(view(state.db.get(&id)?, &settings))
 }
 #[tauri::command]
 fn retry_operation(state: State<'_, Arc<AppState>>, id: String, operation: String) -> Result<()> {
@@ -249,13 +266,18 @@ pub fn run() {
             let db = Database::open(&directory.join("publisher.sqlite"))
                 .map_err(std::io::Error::other)?;
             db.recover().map_err(std::io::Error::other)?;
+            let http = reqwest::Client::builder()
+                .user_agent("OrlofskyPublisher/0.1")
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .build()?;
             let state = Arc::new(AppState {
                 db,
-                http: reqwest::Client::builder()
-                    .user_agent("OrlofskyPublisher/0.1")
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(20))
-                    .build()?,
+                torah: integrations::torah_anytime::TorahAnytime::new(
+                    http.clone(),
+                    Arc::new(auth::Keychain),
+                ),
+                http,
                 handle: app.handle().clone(),
                 google_lock: tokio::sync::Mutex::new(()),
                 cancelled: tokio::sync::Mutex::new(HashSet::new()),
@@ -276,6 +298,7 @@ pub fn run() {
             connect_google,
             test_connection,
             retry_operation,
+            submit_torah,
             open_link,
             export_workspace
         ])

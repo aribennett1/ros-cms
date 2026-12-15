@@ -16,7 +16,8 @@
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "lint": "eslint src vite.config.ts"
+    "lint": "eslint src vite.config.ts",
+    "test:browser": "playwright test"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

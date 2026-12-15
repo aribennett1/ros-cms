@@ -22,7 +22,7 @@ Inspected `/Users/ericbennett/Downloads/Upload Media.html` and its saved asset f
 
 The saved JavaScript assets contain no matching scheduling or lecture-payload implementation. The form proves the names and local input format, but not the final authenticated request, API timezone interpretation, or actual native scheduling behavior. Recorded time must stay independent of publication time. The episode model contains separate recorded date/time fields, and the preview consumes the canonical description and publication instant.
 
-No Playwright runtime has been added. Use direct backend HTTP where possible; authenticated request capture may establish the remaining payload details. Torah Anytime submission remains disabled until media ingestion, native scheduling semantics, and response reconciliation are verified. Never automatically resubmit after editing metadata.
+No Playwright runtime has been added. Use direct backend HTTP where possible; authenticated request capture may establish the remaining payload details. Automatic Drive-video ingestion and explicitly authorized final submission are now implemented, with persisted IDs and snapshots. Native scheduling is gated on matching remote timestamp readback before `/publish`; live verification of those semantics remains pending. Never automatically resubmit after editing metadata.
 
 ## Safety and verification boundaries
 
@@ -31,3 +31,29 @@ Routine tests use local data only. No production episode, lecture, B2 object, or
 Remaining work is documented in README.md. Any live verification must use unpublished Squarespace drafts, private YouTube videos, uniquely named B2 objects, and controlled staging files. No real publishing credentials are required for local formatting, linting, unit tests, or packaging.
 
 References: [Tauri architecture](https://v2.tauri.app/concept/), [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [B2 copy](https://www.backblaze.com/apidocs/b2-copy-file), [Squarespace research repository](https://github.com/timncox/squarespace-mcp).
+
+## Torah Anytime authentication and staged publishing contract
+
+The existing private script establishes the following sequence. Preserve these stages separately when implementing submission; the login token is shared across them.
+
+1. `POST /login` on `https://api.torahanytime.com` accepts JSON containing `email`, `password`, and `base_url: "https://torahanytime.com"`. The response's `token` becomes the bearer credential.
+2. `POST /uploads/url-fetch` starts ingestion with `name`, `url`, `uploader_version`, and `user_agent` from the existing workflow. Its success only means ingestion was requested.
+3. `GET /uploads` finds the upload; `GET /uploads/{upload.id}` checks `upload_completed`. Do not create/process a lecture before completion.
+4. `POST /admin/lectures` creates the lecture metadata (including any thumbnail payload prepared by the existing workflow) and returns `id`. Creation and media processing are different operations.
+5. `POST /uploads/{upload.id}/publish` connects that upload with the returned `lectureId` and the `shouldApplyWatermark`, `shouldBeHd`, and `shouldSkipIntro` flags. Native publication scheduling must still be verified separately; the route's name alone does not establish schedule semantics.
+
+Persist the upload ID, lecture ID, and each stage's outcome before proceeding. After an uncertain write response, reconcile the remote state rather than replaying the write. A renewed login must not restart ingestion or create another lecture. The private script's automatic Drive deletion is intentionally not copied; staged files must stay available until import is verified.
+
+Authentication is now implemented in the Rust adapter. Username/email, password, and the cached bearer token remain in macOS Keychain. A shared lock prevents duplicate concurrent logins and invalidates the old token when credentials change. JWT expiry is an optional renewal hint, not local signature verification; opaque tokens are supported. On a read-only 401 response the adapter renews once, while 403 is reported as an account permission problem. Response bodies and tokens are excluded from error messages and frontend responses. HTTP redirects are disabled, so credentials are not forwarded to another location.
+
+The connection test only calls `/login` and `GET /uploads`; it cannot submit a lecture. The supplied script has no usable password, so a live authenticated request remains pending user-entered credentials. Mocked HTTP tests cover the exact login JSON, Keychain-store abstraction, cache reuse, concurrent login deduplication, credential replacement, malformed responses, token renewal bounds, and error redaction.
+
+## Implemented ingestion and submission gate
+
+The planner automatically queues Drive video sharing for Torah Anytime, then ingestion as soon as the Drive upload and sharing are verified. It never queues `torahSubmit`. Ingestion uses a stable episode/Drive-ID filename, reconciles by that name, requests `/uploads/url-fetch` only when needed, and polls `/uploads/{id}` every 15 seconds while import is incomplete. Waiting does not consume the network retry budget. Only the video is made shareable for ingestion; the local thumbnail is encoded as the existing script's base64 + MD5 `FILE_photo` object at lecture creation.
+
+`submit_torah` is an explicit Tauri command called only by the editor's Submit button. In one SQLite transaction it freezes the current metadata and authorizes/enqueues the final job. Duplicate authorizations are rejected. The final job checks the authorized upload, creates a lecture, persists its ID, then sends `/uploads/{uploadId}/publish`. Metadata changes afterward are shown as differences and never trigger another final submission. A rejected second call can be retried with the stored lecture ID; unknown write outcomes pause for review.
+
+For a requested schedule, `schedule_publish` is sent as canonical UTC and read back through `GET /admin/lectures/{id}` before the final call. This readback route and timestamp representation are not yet live-verified. If the request fails or the timestamp is absent/different, `/publish` is not called and the saved lecture ID is displayed for review. No schedule means explicit immediate-processing intent in the preview. A successful final HTTP response is recorded as Submitted, not as proof of scheduled/public publication.
+
+Mocked-HTTP tests cover automatic ingestion before authorization, the two final calls only after authorization, frozen metadata during concurrent edits, duplicate-click prevention, saved-ID retry, uncertain creation, unverified schedule rejection, ingestion waiting without repeated POSTs, and restart recovery around each irreversible stage. No real lecture, upload, or public sharing permission was created by these tests.
