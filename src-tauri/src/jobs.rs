@@ -19,6 +19,8 @@ pub struct Job {
     pub initiating: bool,
     pub result: Option<serde_json::Value>,
     pub media_identity: Option<String>,
+    #[serde(default)]
+    pub youtube_channel_id: Option<String>,
 }
 impl Database {
     pub fn queue(&self, e: &Episode, operation: &str, fingerprint: String) -> Result<()> {
@@ -245,6 +247,7 @@ mod tests {
             initiating: false,
             result: None,
             media_identity: None,
+            youtube_channel_id: None,
         };
         for _ in 0..4 {
             complete(&mut job, Err(Failure::transient("retry")));
@@ -317,6 +320,7 @@ pub(crate) fn enqueue(
         initiating: false,
         result: None,
         media_identity: None,
+        youtube_channel_id: None,
     };
     c.execute("INSERT INTO jobs(id,episode_id,operation,fingerprint,state,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(episode_id,operation,fingerprint) DO UPDATE SET id=excluded.id,state='Pending',attempts=0,next_attempt=0,document=excluded.document WHERE jobs.state IN ('Completed','Cancelled')",params![job.id,job.episode_id,job.operation,job.fingerprint,job.state,serde_json::to_string(&job).map_err(|_|"Invalid job")?]).map_err(|_|"Cannot queue operation")?;
     Ok(())

@@ -24,7 +24,11 @@ tokio-tungstenite = "0.28"
 cookie = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-keyring = { version = "3", features = ["apple-native", "windows-native"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+fs2 = "0.4"
+argon2 = "0.5"
+zeroize = "1"
+tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
@@ -37,6 +41,3 @@ urlencoding = "2"
 futures-util = "0.3"
 open = "5"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
-
-[dev-dependencies]
-tempfile = "3"

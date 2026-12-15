@@ -1,8 +1,22 @@
 # Authentication setup
 
+## Local removal and encrypted credentials
+
+In the episode editor choose **Remove from this Mac…**, then **Remove local episode**. This permanently removes the local episode and its queued/failed jobs, including local remote-ID references. It does not delete source media, B2 objects, YouTube videos, Drive files, Torah Anytime lectures, or Squarespace posts. Export a workspace backup first if you want to retain the record. Removal is refused while any job for that episode is running; wait for completion and try again. Removing a record does not revoke a submission that already happened or undo cleanup already performed. New episode numbering is still suggested from remaining local records; review it after removing numbered episodes.
+
+The desktop app now uses only an encrypted credential file. Settings → **Credential storage** lets you create it with a password of at least 12 characters and a matching confirmation. The app uses only this file. Existing migrated credentials remain available after unlocking; newly configured services use the same encrypted store.
+
+The encrypted file is `~/Library/Application Support/com.rabbiorlofsky.publisher/credentials.vault.json`. It uses Argon2id (64 MiB, three passes, one lane) for password-to-key derivation and AES-256-GCM authenticated encryption with a fresh random nonce on every save. Only ciphertext is written, using a restricted-permission atomic temporary file and rename. The password is not saved. The derived key stays in native process memory for the session and is cleared on lock/drop; temporary plaintext buffers and stored values are cleared when released. Like other desktop password managers, this does not protect an unlocked process from a compromised OS or guarantee that all IPC/runtime copies can be erased.
+
+Credentials and refreshed tokens use only the encrypted file, with no OS credential-store fallback when locked. Reopen the app and unlock once in Settings; background work pauses until unlocked. **Lock credentials** is available after active queued work finishes. On exit the in-memory key is discarded. Password loss cannot be recovered: keep a secure backup of the encrypted file and remember its password. Workspace exports exclude both this file and credentials. Chrome's dedicated Squarespace profile maintains its own browser-session data separately; locking the vault does not log out Chrome.
+
+Squarespace editorial rules and all three collection IDs are recorded in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). The editor provides a duplication-plan preview and read-only template inspection; remote duplication/save is still unfinished.
+
+## Service configuration
+
 This guide describes the authentication that the current desktop app is designed to use. It does **not** mean every publishing adapter is complete or live-tested. See [README.md](README.md#current-implementation-status) for implementation status.
 
-Open **Orlofsky Publishing Studio → Settings**. Secrets entered with **Save to Keychain** are stored in macOS Keychain under `com.rabbiorlofsky.publisher`. The app displays whether a credential exists without returning its value to the frontend. Client IDs, folder IDs, templates, and series settings are ordinary SQLite configuration.
+Open **Orlofsky Publishing Studio → Settings**. Secrets entered with **Save credential** are stored in the unlocked encrypted file. The app displays whether a credential exists without returning its value to the frontend. Client IDs, folder IDs, templates, and series settings are ordinary SQLite configuration.
 
 Keep real credentials out of this file, Git, screenshots, and issue reports. `docs/tatScript.gs` is private and must remain gitignored.
 
@@ -14,7 +28,7 @@ Keep real credentials out of this file, Git, screenshots, and issue reports. `do
 2. In **APIs & Services → Library**, enable **YouTube Data API v3** and **Google Drive API**.
 3. In **Google Auth Platform**, configure the consent screen with an app name and your contact details. For a personal Google account, use an External audience and add the account you will sign in with as a test user while the app is in Testing.
 4. Create an OAuth client with application type **Desktop app**. Do not choose Web application or a service account. Copy its client ID and client secret; if downloading its JSON file, keep that file outside this repository.
-5. In the app's Settings, paste the client ID into **Desktop OAuth client ID**. This field saves automatically. Paste the client secret into **Google desktop client secret** and click **Save to Keychain**.
+5. In the app's Settings, paste the client ID into **Desktop OAuth client ID**. This field saves automatically. Paste the client secret into **Google desktop client secret** and click **Save credential**.
 
 A desktop client uses a temporary `http://localhost:<port>/oauth` callback. You do not configure a public callback server or a static website origin. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
 
@@ -25,7 +39,7 @@ A desktop client uses a temporary `http://localhost:<port>/oauth` callback. You 
 3. Under **Google Drive**, click **Connect in system browser** and grant access. You can select the same Google account or another account.
 4. Click its **Test connection** and check the account name.
 
-The two connections are currently separate consent flows. YouTube requests `youtube.force-ssl`; Drive requests `drive.file`. Access and refresh tokens are saved in Keychain, and the backend refreshes access tokens when needed. Browser login does not require pasting tokens manually.
+The two connections are currently separate consent flows. YouTube requests `youtube.force-ssl`; Drive requests `drive.file`. Access and refresh tokens are saved in the encrypted vault, and the backend refreshes access tokens when needed. Browser login does not require pasting tokens manually.
 
 For staging, enter a folder ID in **Drive staging folder ID**, or leave it blank to use My Drive. A folder URL ends in `/folders/FOLDER_ID`. The `drive.file` scope does not grant arbitrary access to every existing folder: folder selection/access still needs live verification in this app. If a folder is rejected, leave the ID blank for initial controlled testing. Per-series folder overrides are available below the account settings.
 
@@ -47,7 +61,7 @@ Backblaze's native API uses an application key rather than Google OAuth. The cur
 3. Give the key a recognizable name, such as `orlofsky-publisher`. Create a normal application key; do not paste your master key into the app.
 4. Grant the access needed to list buckets and files, read files, and write/copy files. In the console, the Read and Write option supplies the main file access; ensure bucket-name listing is permitted where offered. Current operations use `listBuckets`, `listFiles`, `readFiles`, and `writeFiles`. Automatic deletion is not enabled in this build.
 5. Copy the **keyID** and **applicationKey** immediately; the secret is only shown at creation.
-6. In Settings → **Backblaze B2**, save **Application key ID** and **Application key** separately with **Save to Keychain**.
+6. In Settings → **Backblaze B2**, save **Application key ID** and **Application key** separately with **Save credential**.
 7. Click **Test authorization**. The current test checks authorization and access to the main show's configured bucket, not every series.
 
 **Current key compatibility limitation:** the adapter uses `b2_authorize_account` v2 and one shared credential pair. Backblaze's newer keys restricted to a selected group of buckets require v4 authorization and are not supported yet. For all three series, the current implementation needs a standard key able to access all three buckets; if creating a new unrestricted key, choose the standard all-buckets option rather than a selected multi-bucket restriction. If granting all-bucket access is unsuitable, wait for scoped multi-bucket/per-series key support. A single-bucket key can only serve that bucket, and the main-bucket connection test will fail for a key scoped elsewhere. See [Backblaze's API version notes](https://www.backblaze.com/apidocs/b2-authorize-account).
@@ -64,6 +78,12 @@ Do not recreate these buckets or change existing production permissions just to 
 
 Reference: [Create and manage Backblaze application keys](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys).
 
+### Required YouTube channel and thumbnail recovery
+
+The required destination defaults to **@RabbiOrlofsky**. Settings accepts an `@handle` or channel ID. Before uploads, resumed upload requests, metadata changes, and thumbnail changes, the backend resolves the configured handle through YouTube and checks the authorized channel. Settings → YouTube → **Test connection** reports the channel name and ID and rejects a mismatch. Reconnect and select the intended YouTube channel/Brand Account in Google's chooser; choosing the same Gmail address alone does not prove the correct channel was authorized.
+
+Existing videos stay on the channel where they were uploaded. The app does not delete or move them when reconnecting. Thumbnail/metadata updates check that the saved video belongs to the required channel. A thumbnail HTTP 404 means the video could not be found for that request; verify the saved link and channel before retrying. An old resumable session without a recorded channel, or one from another channel, requires remote review instead of automatic resumption. Replacement uploads for a video already saved on the wrong channel still require a separate reviewed workflow.
+
 ## 3. Squarespace 7.0 — browser connection and read-only verification
 
 Keep using **Continue with Google** for your Squarespace account. This is separate from the YouTube/Drive OAuth connection: those Google API tokens cannot authenticate the Squarespace editor. No Squarespace password or Gmail password is entered into this app.
@@ -72,7 +92,7 @@ Keep using **Continue with Google** for your Squarespace account. This is separa
 2. In Settings → **Squarespace 7.0**, click **Connect Squarespace**. The app opens a separate Chrome profile at `~/Library/Application Support/com.rabbiorlofsky.publisher/squarespace-chrome/`. It does not read or automate your personal Chrome profile.
 3. In that window, finish Squarespace sign-in using **Continue with Google**, including any Google verification/2FA. Choose the account that can edit `rabbiorlofsky.squarespace.com`. This first window runs without remote debugging or app control. After the Squarespace editor loads, quit that dedicated Chrome instance with **Command-Q**. The app then reopens the same profile for verification. Finish this first step within ten minutes, or cancel and reconnect.
 4. In the reopened verification window, the app captures applicable Squarespace cookies (including HttpOnly cookies) and the CSRF crumb. **Cookie presence is not sufficient:** it concurrently requests the site's private collections endpoint from Chrome and from Rust. Both requests must succeed. It then captures the latest site cookies, closes the dedicated Chrome window to stop further browser-side rotation, and runs a final Rust connection check.
-5. Only after all those checks pass is the session saved in macOS Keychain and the connection marked verified. Watch the status beside the controls; a login page, HTTP 401/403, incomplete session, or failed simultaneous-use check does not count as a connection.
+5. Only after all those checks pass is the session saved in the encrypted vault and the connection marked verified. Watch the status beside the controls; a login page, HTTP 401/403, incomplete session, or failed simultaneous-use check does not count as a connection.
 6. Click **Test connection** to check the saved session with a real read-only API request. It refreshes a stale CSRF crumb once when possible and persists rotated Squarespace cookies. It never creates or modifies a post.
 7. Click **Test simultaneous use** to reopen the dedicated Chrome profile and rerun the overlapping browser/API checks. **Reconnect** uses the same verified capture flow when the session expires. **Cancel sign-in** stops capture without overwriting the previously stored session; that older session may itself be expired.
 
@@ -86,11 +106,11 @@ Google may reject sign-in with “This browser or app may not be secure” when 
 
 ### Storage, disconnecting, and troubleshooting
 
-The backend stores its Squarespace cookie/crumb bundle under the `squarespace-auth` Keychain entry. It never returns cookies to frontend JavaScript or writes a plaintext cookie export. The dedicated browser profile is restricted to your OS user; Chrome maintains its own browser login data there, including any Google session you establish. Only cookies applicable to the configured Squarespace site are captured by the app. The normal Chrome profile and Gmail credentials are not read.
+The backend stores its Squarespace cookie/crumb bundle under the `squarespace-auth` vault entry. It never returns cookies to frontend JavaScript or writes a plaintext cookie export. The dedicated browser profile is restricted to your OS user; Chrome maintains its own browser login data there, including any Google session you establish. Only cookies applicable to the configured Squarespace site are captured by the app. The normal Chrome profile and Gmail credentials are not read.
 
-**Forget saved connection** clears the Squarespace Keychain entries and app verification status. It does not sign out Google or erase Chrome's dedicated profile. A later Connect may reuse the browser's remembered sign-in. Session errors use Reconnect; network/rate-limit errors use Test connection again later. Closing the dedicated window or cancelling leaves authentication incomplete.
+**Forget saved connection** clears the Squarespace encrypted-vault entries and app verification status. It does not sign out Google or erase Chrome's dedicated profile. A later Connect may reuse the browser's remembered sign-in. Session errors use Reconnect; network/rate-limit errors use Test connection again later. Closing the dedicated window or cancelling leaves authentication incomplete.
 
-The **Manual session fallback** section retains the old cookie-header/CSRF inputs for troubleshooting. Manual values cannot bypass the simultaneous-use requirement. To obtain them, inspect an authenticated request in your normal browser's developer tools and copy only the Cookie header value and `x-csrf-token` value into their respective Keychain inputs. Never paste a full cURL command or network capture into Git. Automatic connection is the preferred path.
+The **Manual session fallback** section retains the old cookie-header/CSRF inputs for troubleshooting. Manual values cannot bypass the simultaneous-use requirement. To obtain them, inspect an authenticated request in your normal browser's developer tools and copy only the Cookie header value and `x-csrf-token` value into their respective credential inputs. Never paste a full cURL command or network capture into Git. Automatic connection is the preferred path.
 
 **Scope:** the Test button verifies authenticated collection reads and CSRF availability. Squarespace 7.0 template duplication, podcast/audio fields, content writes, and native scheduling remain unfinished and require separate unpublished-draft verification. Successful authentication does not claim those operations work.
 
@@ -98,10 +118,10 @@ Research and existing solutions: [squarespace-mcp's interactive Chrome session c
 
 ## 4. Torah Anytime — automatic ingestion and explicit submission
 
-The adapter uses the existing script's email/password login: `POST https://api.torahanytime.com/login` with `email`, `password`, and `base_url: https://torahanytime.com`. It saves the returned bearer token in Keychain and uses it for authenticated requests. The Drive video is ingested automatically; lecture creation and final publication require an explicit Submit click.
+The adapter uses the existing script's email/password login: `POST https://api.torahanytime.com/login` with `email`, `password`, and `base_url: https://torahanytime.com`. It saves the returned bearer token in the encrypted vault and uses it for authenticated requests. The Drive video is ingested automatically; lecture creation and final publication require an explicit Submit click.
 
 1. Use the credentials for the Torah Anytime account that has the existing speaker/upload permissions. They are the credentials used by the private publishing workflow, not Google OAuth tokens.
-2. Enter **Username (email)** and **Password** under Settings → **Torah Anytime**, clicking **Save to Keychain** for each. Changing either removes the old saved session. Click **Sign in & test connection**: the app obtains a token and makes the read-only `GET /uploads` request. A successful result verifies login and upload-list access without creating a lecture.
+2. Enter **Username (email)** and **Password** under Settings → **Torah Anytime**, clicking **Save credential** for each. Changing either removes the old saved session. Click **Sign in & test connection**: the app obtains a token and makes the read-only `GET /uploads` request. A successful result verifies login and upload-list access without creating a lecture.
 3. Keep the private `docs/tatScript.gs` local for adapter development. Do not copy its credentials into source code or commit the script.
 4. Speaker/category configuration belongs in the appropriate series's **Torah Anytime configuration (JSON)**, without passwords or tokens. Use existing workflow identifiers; do not guess them.
 
@@ -111,7 +131,7 @@ The adapter uses the existing script's email/password login: `POST https://api.t
 8. Changes after the click are indicated but do not replace the saved snapshot or trigger resubmission. If the second call is rejected definitively, **Retry operation** resumes with the saved lecture ID. An uncertain write response requires remote review; it is not blindly repeated. Do not delete staged Drive files while ingestion is underway.
 9. After the final `/publish` call succeeds and its success is saved, the app automatically **permanently deletes the submitted video from Google Drive**, bypassing Trash. It deletes the video ID from the submitted snapshot, even if a replacement has since been selected. This is irreversible; there is no 30-day Trash retention. The thumbnail and original local video remain untouched. The **Drive video permanent deletion** operation shows progress or failure. If it fails, retry that operation only: the successful Torah Anytime submission is retained and is not repeated.
 
-Tokens stay in the Rust backend and Keychain; no token is returned to the frontend. If a token includes JWT expiry information, the backend uses it to renew before expiry. Otherwise it reuses the token until the API rejects it with HTTP 401, then logs in and retries the read-only request once. Repeated rejection stops with an actionable error. HTTP 403 reports a permission problem rather than repeatedly logging in. **Forget saved session** removes just the token; forget the email/password fields too to remove saved login credentials.
+Tokens stay in the Rust backend and encrypted vault; no token is returned to the frontend. If a token includes JWT expiry information, the backend uses it to renew before expiry. Otherwise it reuses the token until the API rejects it with HTTP 401, then logs in and retries the read-only request once. Repeated rejection stops with an actionable error. HTTP 403 reports a permission problem rather than repeatedly logging in. **Forget saved session** removes just the token; forget the email/password fields too to remove saved login credentials.
 
 The supplied private script contains no usable password, so no live login has been performed during development. Enter the password in the app, not in chat or a committed file. The authentication flow has local mocked-HTTP tests.
 
@@ -125,6 +145,6 @@ For the first integration verification, use uniquely named B2 test objects, priv
 
 ## Replacing or removing saved credentials
 
-Use **Save to Keychain** with a new value to replace a saved credential and **Forget** to remove that particular entry. Reconnecting Google replaces the corresponding stored authorization; revoking access in your [Google account's connections](https://myaccount.google.com/connections) invalidates the provider grant. Delete an unused Backblaze application key from its console to revoke it.
+Use **Save credential** with a new value to replace a saved credential and **Forget** to remove that particular entry. Reconnecting Google replaces the corresponding stored authorization; revoking access in your [Google account's connections](https://myaccount.google.com/connections) invalidates the provider grant. Delete an unused Backblaze application key from its console to revoke it.
 
-Workspace export includes episode metadata and non-secret configuration, but not Keychain credentials or job upload session URLs. A different Mac needs its own authentication setup.
+Workspace export includes episode metadata and non-secret configuration, but not encrypted-vault credentials or job upload session URLs. A different Mac needs its own authentication setup.

@@ -112,6 +112,10 @@ pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
 pub async fn worker(state: Arc<AppState>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     loop {
+        if !crate::auth::ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            continue;
+        }
         if let (Ok(episodes), Ok(settings)) = (state.db.list(), state.db.settings()) {
             for e in episodes {
                 let _ = plan(&state, &e, &settings);
@@ -190,6 +194,11 @@ async fn run(state: Arc<AppState>, mut job: Job) {
     let _ = state.handle.emit("episode-changed", &job.episode_id);
 }
 async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(), Failure> {
+    if !crate::auth::ready() {
+        return Err(Failure::waiting(
+            "Unlock the credential vault in Settings to continue.",
+        ));
+    }
     let e = state.db.get(&job.episode_id)?;
     let settings = state.db.settings()?;
     if current_fingerprint(&e, &settings, &job.operation).as_ref() != Some(&job.fingerprint) {

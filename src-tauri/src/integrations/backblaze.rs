@@ -231,7 +231,7 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
     let upload_url = upload["uploadUrl"]
         .as_str()
         .ok_or_else(|| Failure::permanent("B2 upload URL missing"))?;
-    super::trusted_url(upload_url, "backblazeb2.com")?;
+    trusted_upload_url(upload_url)?;
     let file = tokio::fs::File::open(&media.path)
         .await
         .map_err(|_| Failure::permanent("Cannot reopen audio"))?;
@@ -264,4 +264,31 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
 pub async fn test(state: &AppState, bucket: &str) -> Outcome<()> {
     B2::connect(state, bucket).await?;
     Ok(())
+}
+
+fn trusted_upload_url(value: &str) -> Outcome<url::Url> {
+    super::trusted_url(value, "backblazeb2.com")
+        .or_else(|_| super::trusted_url(value, "backblaze.com"))
+}
+
+#[cfg(test)]
+mod upload_url_tests {
+    use super::*;
+    #[test]
+    fn accepts_documented_hosts_and_rejects_untrusted_urls() {
+        for value in [
+            "https://pod-000-1143-18.backblaze.com/b2api/v2/b2_upload_file/token",
+            "https://pod.backblazeb2.com/upload",
+        ] {
+            assert!(trusted_upload_url(value).is_ok());
+        }
+        for value in [
+            "http://pod.backblaze.com/upload",
+            "https://backblaze.com.evil.test/upload",
+            "https://evilbackblaze.com/upload",
+            "https://user:secret@pod.backblaze.com/upload",
+        ] {
+            assert!(trusted_upload_url(value).is_err());
+        }
+    }
 }

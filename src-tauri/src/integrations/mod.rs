@@ -2,6 +2,7 @@ pub mod backblaze;
 pub mod google;
 pub mod squarespace;
 mod squarespace_browser;
+pub mod squarespace_plan;
 pub mod torah_anytime;
 pub mod torah_workflow;
 use crate::jobs::Failure;

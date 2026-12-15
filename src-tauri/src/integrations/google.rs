@@ -62,7 +62,7 @@ pub async fn connect(state: &AppState, account: &str) -> Result<String> {
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
         ("access_type", "offline"),
-        ("prompt", "consent"),
+        ("prompt", "select_account consent"),
     ]);
     open::that(url.as_str()).map_err(|_| "Cannot open the system browser")?;
     let (mut stream, _) =
@@ -202,16 +202,120 @@ pub async fn test(state: &AppState, account: &str) -> Outcome<String> {
     };
     let value = json_request(state, account, reqwest::Method::GET, url, None).await?;
     if account == "youtube" {
-        value["items"][0]["snippet"]["title"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| Failure::permanent("No YouTube channel was found"))
+        let (id, title) = authorized_channel(&value)?;
+        check_target_channel(state, &token(state, "youtube").await?, id).await?;
+        Ok(format!("{title} ({id})"))
     } else {
         Ok(value["user"]["displayName"]
             .as_str()
             .unwrap_or("Google Drive")
             .into())
     }
+}
+fn authorized_channel(value: &Value) -> Outcome<(&str, &str)> {
+    let items = value["items"].as_array().filter(|a| a.len() == 1)
+        .ok_or_else(|| Failure::permanent("Authorize exactly one YouTube channel. Reconnect and choose the intended channel or Brand Account."))?;
+    let id = items[0]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Failure::permanent("YouTube returned no channel ID"))?;
+    Ok((
+        id,
+        items[0]["snippet"]["title"].as_str().unwrap_or("YouTube"),
+    ))
+}
+fn require_channel(expected: &str, actual: &str) -> Outcome<()> {
+    if expected.trim().is_empty() {
+        return Err(Failure::permanent(format!("Connected YouTube channel: {actual}. Set the intended channel ID in Settings before uploading or updating videos.")));
+    }
+    if expected.trim() != actual {
+        return Err(Failure::permanent(format!("YouTube channel mismatch: connected {actual}, required {}. Reconnect YouTube and choose the correct channel or Brand Account. No video was changed.", expected.trim())));
+    }
+    Ok(())
+}
+fn require_upload_channel(saved: Option<&str>, actual: &str) -> Outcome<()> {
+    if saved != Some(actual) {
+        return Err(Failure::uncertain("This upload session belongs to a different or unrecorded YouTube channel. Review the original channel before starting a replacement upload. The app will not resume this session on the new channel."));
+    }
+    Ok(())
+}
+async fn upload_token(state: &AppState, account: &str, job: &Job) -> Outcome<String> {
+    if account == "youtube" {
+        let (access, channel) = youtube_access(state).await?;
+        require_upload_channel(job.youtube_channel_id.as_deref(), &channel)?;
+        Ok(access)
+    } else {
+        token(state, account).await
+    }
+}
+async fn check_target_channel(state: &AppState, access: &str, actual: &str) -> Outcome<()> {
+    let target = state.db.settings()?.youtube_channel_id;
+    let target = target.trim();
+    if target.starts_with('@') {
+        let response = super::response(
+            state
+                .http
+                .get("https://www.googleapis.com/youtube/v3/channels")
+                .query(&[("part", "snippet"), ("forHandle", target)])
+                .bearer_auth(access)
+                .send()
+                .await,
+        )
+        .await?;
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| Failure::permanent("Invalid YouTube handle response"))?;
+        let (expected, _) = authorized_channel(&value)?;
+        require_channel(expected, actual)
+    } else {
+        require_channel(target, actual)
+    }
+}
+async fn youtube_access(state: &AppState) -> Outcome<(String, String)> {
+    let access = token(state, "youtube").await?;
+    let response = super::response(
+        state
+            .http
+            .get("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true")
+            .bearer_auth(&access)
+            .send()
+            .await,
+    )
+    .await?;
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|_| Failure::permanent("Invalid YouTube channel response"))?;
+    let (id, _) = authorized_channel(&value)?;
+    check_target_channel(state, &access, id).await?;
+    Ok((access, id.into()))
+}
+fn require_video_channel(video: &Value, channel: &str) -> Outcome<()> {
+    if video["snippet"]["channelId"].as_str() != Some(channel) {
+        return Err(Failure::permanent("This saved YouTube video is missing or belongs to another channel. Reconnecting does not move existing videos. Review the video on its original channel before retrying."));
+    }
+    Ok(())
+}
+async fn youtube_video_access(state: &AppState, id: &str) -> Outcome<()> {
+    let (access, channel) = youtube_access(state).await?;
+    let response = super::response(
+        state
+            .http
+            .get(format!(
+                "https://www.googleapis.com/youtube/v3/videos?part=snippet&id={}",
+                urlencoding::encode(id)
+            ))
+            .bearer_auth(access)
+            .send()
+            .await,
+    )
+    .await?;
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|_| Failure::permanent("Invalid YouTube video response"))?;
+    require_video_channel(&value["items"][0], &channel)
 }
 pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Resource> {
     let key = &job.operation;
@@ -220,6 +324,13 @@ pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome
         "driveVideo" => ("video", "drive"),
         _ => ("thumbnail", "drive"),
     };
+    if account == "youtube" {
+        let (_, channel) = youtube_access(&state).await?;
+        if job.session.is_some() || job.result.is_some() {
+            require_upload_channel(job.youtube_channel_id.as_deref(), &channel)?;
+        }
+        job.youtube_channel_id = Some(channel);
+    }
     let media = e
         .media
         .get(kind)
@@ -265,7 +376,7 @@ pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome
             }
             ("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink".into(),body)
         };
-        let access = token(&state, account).await?;
+        let access = upload_token(&state, account, job).await?;
         job.initiating = true;
         job.media_identity = Some(media.identity.clone());
         state.db.save_job(job)?;
@@ -282,7 +393,7 @@ pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome
     }
     let session = job.session.as_ref().expect("session present").clone();
     super::trusted_url(&session, "googleapis.com")?;
-    let access = token(&state, account).await?;
+    let access = upload_token(&state, account, job).await?;
     let probe = super::response(
         state
             .http
@@ -333,7 +444,7 @@ pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome
         file.read_exact(&mut bytes)
             .await
             .map_err(|_| Failure::permanent("Media could not be read"))?;
-        let access = token(&state, account).await?;
+        let access = upload_token(&state, account, job).await?;
         let r = super::response(
             state
                 .http
@@ -424,6 +535,7 @@ pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> 
         .get("youtube")
         .ok_or_else(|| Failure::permanent("YouTube video is not uploaded"))?;
     let id = &resource.id;
+    youtube_video_access(state, id).await?;
     let url = format!(
         "https://www.googleapis.com/youtube/v3/videos?part=snippet,status,processingDetails&id={}",
         urlencoding::encode(id)
@@ -503,12 +615,34 @@ pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> 
     }
     Ok(schedule)
 }
+async fn thumbnail_response(
+    response: std::result::Result<reqwest::Response, reqwest::Error>,
+) -> Outcome<reqwest::Response> {
+    if response.as_ref().is_ok_and(|r| r.status().as_u16() == 404) {
+        return Err(Failure::permanent("YouTube could not find this video for the connected channel (HTTP 404). Check the saved video link and the authorized channel in Settings. A video uploaded to another channel cannot be moved by reconnecting. The existing video was retained."));
+    }
+    if response.as_ref().is_ok_and(|r| r.status().as_u16() == 403) {
+        let data: Value = response.unwrap().json().await.unwrap_or_default();
+        let reason = data["error"]["errors"][0]["reason"]
+            .as_str()
+            .unwrap_or("unknown");
+        return Err(match reason {
+            "quotaExceeded" | "dailyLimitExceeded" => Failure::permanent("YouTube thumbnail quota exceeded. Wait for the quota to reset, then retry the thumbnail."),
+            "rateLimitExceeded" | "userRateLimitExceeded" => Failure::transient("YouTube thumbnail rate limit reached. Retry later."),
+            "insufficientPermissions" => Failure::permanent("YouTube thumbnail access is missing an OAuth permission. Reconnect YouTube in Settings, then retry the thumbnail."),
+            _ => Failure::permanent("YouTube rejected the custom thumbnail (HTTP 403). Check custom thumbnail eligibility in YouTube Studio > Settings > Channel > Feature eligibility, and confirm the connected channel owns this video. Then retry the thumbnail; the uploaded video is retained."),
+        });
+    }
+    super::response(response).await
+}
+
 pub async fn thumbnail(state: &AppState, e: &Episode) -> Outcome<()> {
     let id = &e
         .remote
         .get("youtube")
         .ok_or_else(|| Failure::permanent("Upload the YouTube video first"))?
         .id;
+    youtube_video_access(state, id).await?;
     let media = e
         .media
         .get("thumbnail")
@@ -522,23 +656,21 @@ pub async fn thumbnail(state: &AppState, e: &Episode) -> Outcome<()> {
         "image/jpeg"
     };
     let access = token(state, "youtube").await?;
-    super::response(
-        state
-            .http
-            .post(format!(
-                "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={}",
-                urlencoding::encode(id)
-            ))
-            .bearer_auth(access)
-            .header("Content-Type", mime)
-            .header("Content-Length", media.size)
-            .body(reqwest::Body::wrap_stream(
-                tokio_util::io::ReaderStream::new(file),
-            ))
-            .send()
-            .await,
-    )
-    .await?;
+    let response = state
+        .http
+        .post(format!(
+            "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={}",
+            urlencoding::encode(id)
+        ))
+        .bearer_auth(access)
+        .header("Content-Type", mime)
+        .header("Content-Length", media.size)
+        .body(reqwest::Body::wrap_stream(
+            tokio_util::io::ReaderStream::new(file),
+        ))
+        .send()
+        .await;
+    thumbnail_response(response).await?;
     Ok(())
 }
 
@@ -959,5 +1091,78 @@ mod cleanup_tests {
         value.as_object_mut().unwrap().remove("deletedAt");
         let decoded: Resource = serde_json::from_value(value).unwrap();
         assert!(decoded.deleted_at.is_none());
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn rejects_wrong_missing_or_ambiguous_channel() {
+        assert!(require_channel("UCwanted", "UCother").is_err());
+        assert!(require_channel("", "UCother").is_err());
+        assert!(require_channel(" UCwanted ", "UCwanted").is_ok());
+        assert!(authorized_channel(&json!({"items":[]})).is_err());
+        assert!(authorized_channel(&json!({"items":[{"id":"UCone"},{"id":"UCtwo"}]})).is_err());
+        assert_eq!(
+            authorized_channel(
+                &json!({"items":[{"id":"UCwanted","snippet":{"title":"Expected"}}]})
+            )
+            .unwrap()
+            .0,
+            "UCwanted"
+        );
+    }
+    #[test]
+    fn saved_upload_cannot_cross_channels_or_silently_resume_legacy_session() {
+        assert!(
+            require_upload_channel(Some("UCold"), "UCnew")
+                .unwrap_err()
+                .ambiguous
+        );
+        assert!(require_upload_channel(None, "UCnew").unwrap_err().ambiguous);
+        assert!(require_upload_channel(Some("UCnew"), "UCnew").is_ok());
+    }
+    #[test]
+    fn missing_video_and_wrong_owner_stop_updates() {
+        assert!(require_video_channel(&Value::Null, "UCwanted").is_err());
+        assert!(
+            require_video_channel(&json!({"snippet":{"channelId":"UCother"}}), "UCwanted").is_err()
+        );
+        assert!(
+            require_video_channel(&json!({"snippet":{"channelId":"UCwanted"}}), "UCwanted").is_ok()
+        );
+    }
+    #[tokio::test]
+    async fn thumbnail_not_found_has_actionable_redacted_error() {
+        use crate::integrations::torah_anytime::tests::{http_fixture, Reply};
+        let (api, server) = http_fixture(vec![Reply {
+            method: "POST",
+            path: "/thumbnail".into(),
+            status: 404,
+            body: "private-provider-detail".into(),
+            bearer: None,
+            expected: None,
+        }])
+        .await;
+        let response = reqwest::Client::new()
+            .post(format!("{api}/thumbnail"))
+            .send()
+            .await;
+        let error = match thumbnail_response(response).await {
+            Err(error) => error,
+            Ok(_) => panic!("404 must fail"),
+        };
+        assert!(error.message.contains("connected channel"));
+        assert!(!error.message.contains("private-provider-detail"));
+        assert!(!error.retryable);
+        server.await.unwrap();
+    }
+    #[test]
+    fn existing_settings_migrate_to_required_rabbi_orlofsky_handle() {
+        let mut settings = serde_json::to_value(Settings::default()).unwrap();
+        settings.as_object_mut().unwrap().remove("youtubeChannelId");
+        let loaded: Settings = serde_json::from_value(settings).unwrap();
+        assert_eq!(loaded.youtube_channel_id, "@RabbiOrlofsky");
     }
 }

@@ -87,16 +87,32 @@ async function desktopFixture(page, ready = true) {
       };
       const calls = [];
       let authorized = false;
+      const callbacks = {};
+      const listeners = {};
+      let callbackId = 0;
       Object.assign(window, {
         isTauri: true,
         __ipcCalls: calls,
+        __emitMediaDrag: (type, payload) =>
+          callbacks[listeners[`tauri://drag-${type}`]]({ payload }),
         __TAURI_INTERNALS__: {
-          transformCallback: () => 1,
+          transformCallback: (handler) => {
+            callbacks[++callbackId] = handler;
+            return callbackId;
+          },
           invoke: async (command, args) => {
             calls.push(command);
             let result;
-            if (command === "plugin:event|listen") result = 1;
-            else if (command === "list_episodes") result = [e];
+            if (command === "plugin:event|listen") {
+              listeners[args.event] = args.handler;
+              result = 1;
+            } else if (command === "select_media") {
+              e.media[args.kind] = {
+                name: args.path.split("/").pop(),
+                size: 1024,
+              };
+              result = e;
+            } else if (command === "list_episodes") result = [e];
             else if (command === "get_settings") result = settings;
             else if (command === "update_episode") {
               Object.assign(e, args.patch);
@@ -189,4 +205,39 @@ test("Submit stays disabled while ingestion is incomplete", async ({
       () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
     ),
   ).toBe(0);
+});
+
+test("native file drops select the matching media and reject multiple files", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  const row = page.locator('[data-drop-kind="audio"]');
+  await row.scrollIntoViewIfNeeded();
+  const box = await row.boundingBox();
+  const emit = async (type, paths) =>
+    page.evaluate(
+      ({ type, paths, box }) => {
+        window.__emitMediaDrag(type, {
+          paths,
+          position: {
+            x: (box.x + box.width / 2) * devicePixelRatio,
+            y: (box.y + box.height / 2) * devicePixelRatio,
+          },
+        });
+      },
+      { type, paths, box },
+    );
+  await emit("over", []);
+  await expect(row).toHaveClass(/drag-over/);
+  await emit("drop", ["/media/episode.mp3"]);
+  await expect(row).toContainText("episode.mp3");
+  await emit("drop", ["/media/one.mp3", "/media/two.mp3"]);
+  await expect(
+    page.getByText("Error: Drop one file onto the matching media row."),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => window.__ipcCalls.filter((c) => c === "select_media").length,
+    ),
+  ).toBe(1);
 });

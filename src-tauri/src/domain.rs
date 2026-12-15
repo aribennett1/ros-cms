@@ -15,6 +15,8 @@ pub struct Series {
     pub directory: String,
     pub prefix: String,
     pub description_template: String,
+    #[serde(default = "default_videographer_credit")]
+    pub videographer_credit: String,
     pub collection_id: String,
     pub template_id: String,
     pub playlist_id: String,
@@ -28,10 +30,26 @@ pub struct Series {
 #[ts(export, export_to = "../../src/types/")]
 pub struct Settings {
     pub google_client_id: String,
+    #[serde(default = "default_youtube_channel")]
+    pub youtube_channel_id: String,
     pub drive_folder: String,
     pub timezone: String,
     pub series: BTreeMap<String, Series>,
     pub accounts: BTreeMap<String, String>,
+}
+pub fn default_collection_id(series: &str) -> &'static str {
+    match series {
+        "main" => "5bbbdc809140b782d10ee6ca",
+        "parsha" => "6532427c1e4e165c21ce126b",
+        "qa" => "6907ad7a8018e44e0f4eacda",
+        _ => "",
+    }
+}
+fn default_videographer_credit() -> String {
+    "For videography bookings, contact Yaakov Shlomo on WhatsApp: +972 55-551-6236".into()
+}
+fn default_youtube_channel() -> String {
+    "@RabbiOrlofsky".into()
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -55,10 +73,11 @@ impl Default for Settings {
             ),
             ("qa", "Q&A Podcast", "Q&A", "Q-A-Podcast", "", "3956213"),
         ] {
-            series.insert(id.into(),Series{name:name.into(),short:short.into(),color:match id {"main"=>"#416c55","parsha"=>"#aa8050",_=>"#6a6a97"}.into(),bucket:bucket.into(),directory:directory.into(),prefix:format!("https://media.blubrry.com/{tracking}/f000.backblazeb2.com/file/{bucket}/{directory}"),description_template:String::new(),collection_id:String::new(),template_id:String::new(),playlist_id:String::new(),drive_folder:String::new(),torah_config:String::new(),sponsorship:id=="main",enabled:vec!["backblaze".into(),"youtube".into(),"drive".into(),"squarespace".into(),"torah".into()]});
+            series.insert(id.into(),Series{name:name.into(),short:short.into(),color:match id {"main"=>"#416c55","parsha"=>"#aa8050",_=>"#6a6a97"}.into(),bucket:bucket.into(),directory:directory.into(),prefix:format!("https://media.blubrry.com/{tracking}/f000.backblazeb2.com/file/{bucket}/{directory}"),description_template:String::new(),videographer_credit:default_videographer_credit(),collection_id:default_collection_id(id).into(),template_id:String::new(),playlist_id:String::new(),drive_folder:String::new(),torah_config:String::new(),sponsorship:id=="main",enabled:vec!["backblaze".into(),"youtube".into(),"drive".into(),"squarespace".into(),"torah".into()]});
         }
         Self {
             google_client_id: String::new(),
+            youtube_channel_id: default_youtube_channel(),
             drive_folder: String::new(),
             timezone: "America/New_York".into(),
             series,
@@ -158,6 +177,8 @@ pub struct Episode {
     pub recorded_time: String,
     pub publish_at: Option<String>,
     pub sponsorship: String,
+    #[serde(default)]
+    pub show_notes: String,
     pub description_override: Option<String>,
     pub slug_override: Option<String>,
     pub created_at: String,
@@ -190,6 +211,7 @@ impl Episode {
             recorded_time: String::new(),
             publish_at: None,
             sponsorship: String::new(),
+            show_notes: String::new(),
             description_override: None,
             slug_override: None,
             created_at: now.clone(),
@@ -212,6 +234,7 @@ pub struct Derived {
     pub filename: String,
     pub object_name: String,
     pub description: String,
+    pub squarespace_blurb: String,
     pub audio_url: String,
     pub suggested_audio_url: String,
     pub youtube_url: String,
@@ -221,6 +244,7 @@ pub struct Derived {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/types/")]
 pub struct EpisodeView {
+    pub squarespace: crate::integrations::squarespace_plan::SquarespacePlan,
     #[serde(flatten)]
     #[ts(flatten)]
     pub episode: Episode,
@@ -307,6 +331,7 @@ pub fn derive(e: &Episode, s: &Settings) -> Derived {
             } else {
                 ""
             },
+            e.show_notes.trim(),
             boilerplate.as_str(),
         ]
         .into_iter()
@@ -321,6 +346,15 @@ pub fn derive(e: &Episode, s: &Settings) -> Derived {
         suggested_audio_url: format!("{}{}", c.prefix, encode_filename(&filename)),
         filename,
         description,
+        squarespace_blurb: if e.series == "main" {
+            [e.sponsorship.trim(), c.videographer_credit.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            String::new()
+        },
         audio_url: e
             .remote
             .get("audio")
@@ -337,6 +371,7 @@ pub fn derive(e: &Episode, s: &Settings) -> Derived {
 pub fn view(e: Episode, s: &Settings) -> EpisodeView {
     let computed = derive(&e, s);
     EpisodeView {
+        squarespace: crate::integrations::squarespace_plan::plan(&e, s, &computed),
         torah: torah_preview(&e, s),
         episode: e,
         computed,

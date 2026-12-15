@@ -1,9 +1,11 @@
 mod auth;
+mod credential_slots;
 mod domain;
 mod integrations;
 mod jobs;
 mod storage;
 mod sync;
+mod vault;
 use domain::*;
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
@@ -23,6 +25,12 @@ pub struct AppState {
 fn list_episodes(state: State<'_, Arc<AppState>>) -> Result<Vec<EpisodeView>> {
     let s = state.db.settings()?;
     Ok(state.db.list()?.into_iter().map(|e| view(e, &s)).collect())
+}
+#[tauri::command]
+fn remove_episode_local(state: State<'_, Arc<AppState>>, id: String) -> Result<()> {
+    state.db.remove_local(&id)?;
+    let _ = state.handle.emit("episode-changed", &id);
+    Ok(())
 }
 #[tauri::command]
 fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings> {
@@ -76,6 +84,7 @@ fn update_episode(
                 "recordedDate",
                 "recordedTime",
                 "sponsorship",
+                "showNotes",
                 "descriptionOverride",
                 "slugOverride",
             ]
@@ -106,28 +115,48 @@ async fn select_media(
     state: State<'_, Arc<AppState>>,
     id: String,
     kind: String,
+    path: Option<String>,
 ) -> Result<Option<EpisodeView>> {
     if !["audio", "video", "thumbnail"].contains(&kind.as_str()) {
         return Err("Unknown media kind".into());
     }
-    let app = state.handle.clone();
-    let chosen_kind = kind.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || {
-        let picker = app.dialog().file();
-        let picker = match chosen_kind.as_str() {
-            "audio" => picker.add_filter("MP3 audio", &["mp3"]),
-            "thumbnail" => picker.add_filter("Thumbnail", &["jpg", "jpeg", "png"]),
-            _ => picker.add_filter("Video", &["mp4", "mov", "m4v", "mkv"]),
-        };
-        picker.blocking_pick_file()
-    })
-    .await
-    .map_err(|_| "File picker failed")?;
-    let Some(path) = path else { return Ok(None) };
-    let path = path.into_path().map_err(|_| "Select a local file")?;
+    let path = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let app = state.handle.clone();
+        let chosen_kind = kind.clone();
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            let picker = app.dialog().file();
+            let picker = match chosen_kind.as_str() {
+                "audio" => picker.add_filter("MP3 audio", &["mp3"]),
+                "thumbnail" => picker.add_filter("Thumbnail", &["jpg", "jpeg", "png"]),
+                _ => picker.add_filter("Video", &["mp4", "mov", "m4v", "mkv"]),
+            };
+            picker.blocking_pick_file()
+        })
+        .await
+        .map_err(|_| "File picker failed")?;
+        let Some(path) = path else { return Ok(None) };
+        path.into_path().map_err(|_| "Select a local file")?
+    };
     let path = tokio::fs::canonicalize(path)
         .await
         .map_err(|_| "Cannot resolve selected file")?;
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let allowed = match kind.as_str() {
+        "audio" => ["mp3"].contains(&extension.as_str()),
+        "thumbnail" => ["jpg", "jpeg", "png"].contains(&extension.as_str()),
+        _ => ["mp4", "mov", "m4v", "mkv"].contains(&extension.as_str()),
+    };
+    if !allowed {
+        return Err(
+            "Choose an MP3 for audio, JPG/PNG for thumbnails, or MP4/MOV/M4V/MKV for video".into(),
+        );
+    }
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|_| "Cannot read selected file")?;
@@ -161,6 +190,40 @@ async fn select_media(
     let result=state.db.update(&id,|e|{if kind=="video"&&e.remote.contains_key("youtube")&&e.media.get("video").is_some_and(|old|old.identity!=media.identity){return Err("YouTube video replacement requires a separate reviewed workflow; the existing video is retained".into())}e.media.insert(kind,media);e.updated_at=chrono::Utc::now().to_rfc3339();e.revision+=1;Ok(view(e.clone(),&settings))})?;
     let _ = state.handle.emit("episode-changed", &id);
     Ok(Some(result))
+}
+#[tauri::command]
+fn credential_storage_status() -> Result<auth::Status> {
+    auth::status()
+}
+#[tauri::command]
+async fn create_credential_vault(password: String) -> Result<()> {
+    let password = zeroize::Zeroizing::new(password);
+    tauri::async_runtime::spawn_blocking(move || auth::create_file(&password))
+        .await
+        .map_err(|_| "Vault creation failed")?
+}
+#[tauri::command]
+async fn unlock_credential_vault(password: String) -> Result<()> {
+    let password = zeroize::Zeroizing::new(password);
+    tauri::async_runtime::spawn_blocking(move || auth::unlock(&password))
+        .await
+        .map_err(|_| "Vault unlock failed")?
+}
+#[tauri::command]
+fn lock_credential_vault(state: State<'_, Arc<AppState>>) -> Result<()> {
+    // Keep the queue mutex until locking completes so a job cannot start between checks.
+    let c = state.db.0.lock().map_err(|_| "Database lock failed")?;
+    let running: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='Running')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "Cannot check running work")?;
+    if running {
+        return Err("Wait for active background work to finish before locking credentials.".into());
+    }
+    auth::lock()
 }
 #[tauri::command]
 fn credential_status() -> Vec<String> {
@@ -253,6 +316,23 @@ async fn connect_squarespace(state: State<'_, Arc<AppState>>) -> Result<String> 
     result
 }
 #[tauri::command]
+async fn inspect_squarespace_template(
+    state: State<'_, Arc<AppState>>,
+    series: String,
+) -> Result<String> {
+    let settings = state.db.settings()?;
+    let config = settings.series.get(&series).ok_or("Unknown series")?;
+    let template = state
+        .squarespace
+        .inspect_template(&config.collection_id, &config.template_id)
+        .await?;
+    let item = template["itemId"].as_str().ok_or("Template ID missing")?;
+    state
+        .db
+        .save_squarespace_template(&config.collection_id, item, &template["post"])?;
+    Ok(format!("Read-only template inspection saved locally: {} ({item}). No post was duplicated, changed, or published. Field mapping still needs verification against this site's saved layout.",template["post"]["title"].as_str().unwrap_or("Untitled")))
+}
+#[tauri::command]
 fn cancel_squarespace(state: State<'_, Arc<AppState>>) {
     state.squarespace.cancel_connect();
 }
@@ -326,6 +406,8 @@ pub fn run() {
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            auth::initialize(directory.join("credentials.vault.json"))
+                .map_err(std::io::Error::other)?;
             let db = Database::open(&directory.join("publisher.sqlite"))
                 .map_err(std::io::Error::other)?;
             db.recover().map_err(std::io::Error::other)?;
@@ -338,11 +420,11 @@ pub fn run() {
                 db,
                 torah: integrations::torah_anytime::TorahAnytime::new(
                     http.clone(),
-                    Arc::new(auth::Keychain),
+                    Arc::new(auth::VaultStore),
                 ),
                 squarespace: integrations::squarespace::Squarespace::new(
                     http.clone(),
-                    Arc::new(auth::Keychain),
+                    Arc::new(auth::VaultStore),
                 ),
                 http,
                 handle: app.handle().clone(),
@@ -355,16 +437,22 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_episodes,
+            remove_episode_local,
             get_settings,
             save_settings,
             create_episode,
             update_episode,
             select_media,
             credential_status,
+            credential_storage_status,
+            create_credential_vault,
+            unlock_credential_vault,
+            lock_credential_vault,
             save_credential,
             connect_google,
             connect_squarespace,
             cancel_squarespace,
+            inspect_squarespace_template,
             test_connection,
             retry_operation,
             submit_torah,

@@ -10,3 +10,5 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,next_attempt);
 PRAGMA user_version = 1;
+
+CREATE TABLE IF NOT EXISTS squarespace_templates (collection_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, document TEXT NOT NULL);

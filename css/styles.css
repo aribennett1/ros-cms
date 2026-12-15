@@ -896,3 +896,15 @@ td {
     display: none;
   }
 }
+
+.upload {
+  flex-wrap: wrap;
+}
+.upload.drag-over {
+  outline: 2px solid #416c55;
+  background: #edf4ed;
+}
+.drop-hint {
+  flex-basis: 100%;
+  text-align: center;
+}

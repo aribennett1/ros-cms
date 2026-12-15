@@ -17,6 +17,9 @@ const SITE: &str = "https://rabbiorlofsky.squarespace.com";
 const HOST: &str = "rabbiorlofsky.squarespace.com";
 const COLLECTIONS: &str = "/api/commondata/GetCollections/";
 const SLOT: &str = "squarespace-auth";
+fn valid_item_id(value: &str) -> bool {
+    value.len() == 24 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
 fn session_expiry() -> f64 {
     -1.
 }
@@ -113,7 +116,7 @@ impl Squarespace {
             );
         }
         self.persist(&session)?;
-        progress("Squarespace simultaneous-use and read-only API checks passed. Session saved in Keychain.");
+        progress("Squarespace simultaneous-use and read-only API checks passed. Session saved in credential storage.");
         Ok(verified_message(count, &session))
     }
     async fn capture(&self, browser: &mut Browser, progress: &impl Fn(&str)) -> Result<Session> {
@@ -183,6 +186,64 @@ impl Squarespace {
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
         Err(last_failure.unwrap_or_else(||"Squarespace sign-in timed out after five minutes. Reconnect and finish Google sign-in in the dedicated Chrome window.".into()))
+    }
+    /// Inspect existing content only. Never duplicates, saves, or publishes a post.
+    pub async fn inspect_template(&self, collection: &str, template: &str) -> Result<Value> {
+        if !valid_item_id(collection) || (!template.is_empty() && !valid_item_id(template)) {
+            return Err(
+                "Squarespace collection/template IDs must be 24 hexadecimal characters".into(),
+            );
+        }
+        let _guard = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Finish Squarespace sign-in or testing first")?;
+        let mut session = self.saved()?;
+        if !session.simultaneous_verified {
+            return Err("Connect Squarespace and pass simultaneous-use verification first".into());
+        }
+        self.verify(&mut session).await?;
+        let path = format!("/api/content-collections/{collection}/content-items?limit=50");
+        let response = self.get(&path, &session).await?;
+        apply_cookies(&mut session, &response);
+        if !response.status().is_success() {
+            return Err("Squarespace rejected template inspection. No post was changed.".into());
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| "Squarespace returned an unexpected template list")?;
+        let items = value
+            .as_array()
+            .or_else(|| value["items"].as_array())
+            .or_else(|| value["results"].as_array())
+            .ok_or("Squarespace returned no inspectable post list")?;
+        let selected = if template.is_empty() {
+            items.iter().filter(|v| valid_item_id(v["id"].as_str().unwrap_or("")) && v["addedOn"].as_i64().is_some())
+                .max_by_key(|v| v["addedOn"].as_i64().unwrap_or_default())
+        } else { items.iter().find(|v| v["id"].as_str() == Some(template)) }
+            .ok_or("No matching dated template was found among the latest 50 posts. Check the template ID or choose a recent post.")?;
+        let id = selected["id"].as_str().ok_or("Template ID is missing")?;
+        let response = self
+            .get(
+                &format!("/api/content/blogs/{collection}/text-posts/{id}"),
+                &session,
+            )
+            .await?;
+        apply_cookies(&mut session, &response);
+        if !response.status().is_success() {
+            return Err("The site's full post read endpoint is not verified yet. No duplicate or save was attempted.".into());
+        }
+        let full: Value = response
+            .json()
+            .await
+            .map_err(|_| "Squarespace returned an unexpected post body")?;
+        let full = full.get("item").unwrap_or(&full);
+        if full["id"].as_str() != Some(id) || full.get("body").is_none() {
+            return Err("Full template fields were not returned in the expected shape. No duplicate or save was attempted.".into());
+        }
+        self.persist(&session)?;
+        Ok(json!({"collectionId": collection, "itemId": id, "post": full}))
     }
     pub async fn test_connection(&self) -> Result<String> {
         let _guard = self.operation.try_lock().map_err(|_| {
@@ -675,6 +736,26 @@ mod tests {
             headers: vec!["Content-Type: application/json"],
             body: r#"{"collections":[{"id":"fixture-collection","title":"Fixture"}]}"#,
         }
+    }
+    #[tokio::test]
+    async fn inspection_reads_latest_full_template_without_any_write() {
+        let (mut a, _) = adapter();
+        a.persist(&session()).unwrap();
+        let (url, server) = server(vec![ok(), Reply {
+            path: "/api/content-collections/5bbbdc809140b782d10ee6ca/content-items?limit=50", status:200,headers:vec![],
+            body:r#"{"items":[{"id":"111111111111111111111111","addedOn":10},{"id":"222222222222222222222222","addedOn":20}]}"#,
+        }, Reply { path:"/api/content/blogs/5bbbdc809140b782d10ee6ca/text-posts/222222222222222222222222",status:200,headers:vec![],
+            body:r#"{"id":"222222222222222222222222","title":"Latest","body":{"html":"preserved footer"},"excerpt":{"html":"preserved excerpt"}}"#,
+        }]).await;
+        a.api = url;
+        let result = a
+            .inspect_template("5bbbdc809140b782d10ee6ca", "")
+            .await
+            .unwrap();
+        assert_eq!(result["itemId"], "222222222222222222222222");
+        assert_eq!(result["post"]["body"]["html"], "preserved footer");
+        assert!(!result.to_string().contains("fixture-member"));
+        assert_eq!(server.await.unwrap().len(), 3);
     }
     #[test]
     fn captures_only_applicable_site_cookies_including_http_only() {
