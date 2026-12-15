@@ -145,16 +145,18 @@ impl TorahAnytime {
                         self.vault.write(TOKEN_SLOT, "")?;
                     }
                 }
-                return Err(Failure::permanent("Torah Anytime rejected the renewed token. Verify the account and upload permissions before retrying."));
+                return Err(Failure::permanent(format!("{}: Torah Anytime rejected the renewed token. Verify the account and upload permissions before retrying.", api_context("GET", path, StatusCode::UNAUTHORIZED))));
             }
         }
         let status = response.status();
         if status.as_u16() == 429 || status.is_server_error() {
-            return Err(Failure::transient(
-                "Torah Anytime is temporarily unavailable. Try again later.",
-            ));
+            return Err(Failure::transient(format!(
+                "{}: Try again later.",
+                api_context("GET", path, status)
+            )));
         }
-        checked(response, false)?
+        checked_api(response, "GET", path)
+            .await?
             .json()
             .await
             .map_err(|_| Failure::permanent("Torah Anytime returned an unreadable response."))
@@ -168,9 +170,12 @@ impl TorahAnytime {
         use crate::jobs::Failure;
         let response=self.http.post(format!("{}{path}",self.api)).timeout(Duration::from_secs(60)).bearer_auth(token).header("Accept","application/json").json(payload).send().await.map_err(|_|Failure::uncertain("Torah Anytime write result is uncertain. Review the remote resource before any retry."))?;
         if response.status().is_server_error() || response.status() == StatusCode::REQUEST_TIMEOUT {
-            return Err(Failure::uncertain("Torah Anytime write result is uncertain. Review the remote resource before any retry."));
+            return Err(Failure::uncertain(format!(
+                "{}: The write result is uncertain. Review the remote resource before any retry.",
+                api_context("POST", path, response.status())
+            )));
         }
-        checked(response, false).map_err(Failure::permanent)
+        checked_api(response, "POST", path).await
     }
     pub async fn test_connection(&self) -> Result<String> {
         let data = self
@@ -190,6 +195,63 @@ impl TorahAnytime {
     }
 }
 
+fn api_context(method: &str, path: &str, status: StatusCode) -> String {
+    format!(
+        "Torah Anytime {method} {} failed (HTTP {})",
+        path.split('?').next().unwrap_or(path),
+        status.as_u16()
+    )
+}
+
+async fn checked_api(
+    response: Response,
+    method: &str,
+    path: &str,
+) -> std::result::Result<Response, crate::jobs::Failure> {
+    use crate::jobs::Failure;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    // Only selected validation field names are exposed, never provider messages or values.
+    let body = response.json::<Value>().await.ok();
+    let fields: Vec<_> = [
+        "name",
+        "url",
+        "uploader_version",
+        "user_agent",
+        "title",
+        "desc",
+        "speaker",
+        "category",
+        "schedule_publish",
+        "date_recorded",
+    ]
+    .into_iter()
+    .filter(|field| {
+        body.as_ref()
+            .is_some_and(|b| b["errors"].get(*field).is_some())
+    })
+    .collect();
+    let hint = match status.as_u16() {
+        400 | 422 => "The API rejected the request data.",
+        404 if path.starts_with("/uploads/") => "The saved upload was not found. Review the remote upload; another import will not be created automatically.",
+        404 => "The requested API resource was not found.",
+        401 => "Authorization expired. Test the connection to sign in again.",
+        403 => "The account lacks the permissions required for this request.",
+        _ => "The API rejected this request.",
+    };
+    let validation = if fields.is_empty() {
+        String::new()
+    } else {
+        format!(" Invalid fields: {}.", fields.join(", "))
+    };
+    Err(Failure::permanent(format!(
+        "{}: {hint}{validation}",
+        api_context(method, path, status)
+    )))
+}
+
 fn checked(response: Response, login: bool) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
@@ -206,7 +268,11 @@ fn checked(response: Response, login: bool) -> Result<Response> {
         500..=599 => "Torah Anytime is temporarily unavailable. Try again later.",
         _ => "Torah Anytime rejected the request. Verify account access and try again.",
     };
-    Err(message.into())
+    Err(if login {
+        format!("{}: {message}", api_context("POST", "/login", status))
+    } else {
+        message.into()
+    })
 }
 fn valid_token(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
@@ -362,6 +428,62 @@ pub(crate) mod tests {
         });
         (api, server)
     }
+    #[tokio::test]
+    async fn api_rejections_identify_request_status_and_validation_fields_without_values() {
+        for (method, path, status, body, expected) in [
+            (
+                "GET",
+                "/uploads",
+                400,
+                r#"{"message":"private-provider-body"}"#,
+                "request data",
+            ),
+            (
+                "GET",
+                "/uploads/missing-id",
+                404,
+                r#"{}"#,
+                "upload was not found",
+            ),
+            (
+                "POST",
+                "/uploads/url-fetch",
+                422,
+                r#"{"errors":{"url":["private-provider-body"]},"token":"private-token"}"#,
+                "Invalid fields: url",
+            ),
+        ] {
+            let (client, _, server) = fixture(vec![
+                login(r#"{"token":"fixture-token"}"#),
+                Reply {
+                    method,
+                    path: path.into(),
+                    status,
+                    body: body.into(),
+                    bearer: Some("fixture-token"),
+                    expected: None,
+                },
+            ])
+            .await;
+            let error = if method == "GET" {
+                client.read_api(path).await.unwrap_err()
+            } else {
+                let token = client.bearer(None).await.unwrap();
+                match client.post_api(path, &json!({}), &token).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("Expected a rejected request"),
+                }
+            };
+            assert!(error.message.contains(&format!("{method} {path}")));
+            assert!(error.message.contains(&format!("HTTP {status}")));
+            assert!(error.message.contains(expected));
+            assert!(!error.message.contains("private-provider-body"));
+            assert!(!error.message.contains("private-token"));
+            assert!(!error.message.contains("fixture-token"));
+            server.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn login_uses_script_contract_and_reuses_securely_saved_token() {
         let (client, vault, server) = fixture(vec![

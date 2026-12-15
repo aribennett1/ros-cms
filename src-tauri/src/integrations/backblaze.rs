@@ -205,36 +205,6 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
             d.object_name, c.bucket
         )));
     }
-    // A persisted response is reconciled without creating another object.
-    if let Some(data) = &job.result {
-        verify(&b2, data).await?;
-        if data["fileName"].as_str() != Some(d.object_name.as_str()) {
-            return Err(Failure::permanent(
-                "The saved upload reference points at a different object name than this episode expects. Use Upload again after review.",
-            ));
-        }
-        if b2.find(&d.object_name).await?.is_none() {
-            return Err(Failure::permanent(format!(
-                "The saved upload file ID is not listed at “{}”. The file may be hidden or removed. Use Upload again.",
-                d.object_name
-            )));
-        }
-        return resource(
-            data,
-            e,
-            format!(
-                "{}{}",
-                c.prefix,
-                encode_filename(
-                    data["fileName"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .strip_prefix(&c.directory)
-                        .unwrap_or_default()
-                )
-            ),
-        );
-    }
     if job.operation == "audioRename" {
         let current = e
             .remote
@@ -316,108 +286,136 @@ pub async fn test(state: &AppState, bucket: &str) -> Outcome<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-pub struct ListingMatch {
-    pub bucket: String,
-    pub object_name: String,
-    pub file_id: String,
-    pub bytes: u64,
-}
-
-pub enum TrackedListing {
-    Valid(ListingMatch),
-    Relinked(Resource),
-}
-
-fn file_belongs_to_episode(file: &Value, e: &Episode, media_identity: &str) -> bool {
-    file["fileInfo"]["episode_id"].as_str() == Some(e.id.as_str())
-        && file["fileInfo"]["media_identity"].as_str() == Some(media_identity)
-}
-
-fn listing_match(bucket: &str, file: &Value) -> ListingMatch {
-    ListingMatch {
-        bucket: bucket.into(),
-        object_name: file["fileName"].as_str().unwrap_or_default().into(),
-        file_id: file["fileId"].as_str().unwrap_or_default().into(),
-        bytes: file["contentLength"].as_u64().unwrap_or_default(),
+/// Download the public podcast URL, following tracking redirects, and inspect the body.
+pub async fn verify_public_audio(url: &str, expected_bytes: u64) -> Outcome<()> {
+    if expected_bytes == 0 {
+        return Err(Failure::permanent(
+            "Audio verification requires a known file size.",
+        ));
     }
+    let parsed = url::Url::parse(url).map_err(|_| Failure::permanent("Invalid audio URL."))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err(Failure::permanent(
+            "Audio verification requires an HTTPS URL.",
+        ));
+    }
+    let download = tempfile::NamedTempFile::new()
+        .map_err(|_| Failure::transient("Cannot create audio verification download."))?;
+    let output = tokio::process::Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "10",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            &expected_bytes.to_string(),
+            "--output",
+        ])
+        .arg(download.path())
+        .args(["--write-out", "%{http_code}", "--url", url])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| Failure::transient("Could not run curl to verify audio."))?;
+    if !output.status.success() || output.stdout != b"200" {
+        return Err(Failure::transient(
+            "Audio URL did not return a complete HTTP 200 download.",
+        ));
+    }
+    let body = tokio::fs::read(download.path())
+        .await
+        .map_err(|_| Failure::transient("Cannot read downloaded audio."))?;
+    if body.len() as u64 != expected_bytes {
+        return Err(Failure::transient(format!(
+            "Audio size mismatch: expected {expected_bytes} bytes, received {}.",
+            body.len()
+        )));
+    }
+    if !valid_mp3(&body) {
+        return Err(Failure::permanent(
+            "Audio URL returned invalid MP3 content.",
+        ));
+    }
+    Ok(())
 }
 
-async fn matches_tracked(
-    b2: &B2,
-    e: &Episode,
-    remote: &Resource,
-    media_identity: &str,
-    bucket: &str,
-) -> Outcome<Option<ListingMatch>> {
-    let Some(file) = b2.find(&remote.object_name).await? else {
-        return Ok(None);
-    };
-    if file["fileId"].as_str() != Some(remote.id.as_str()) {
-        return Ok(None);
-    }
-    if !file_belongs_to_episode(&file, e, media_identity) {
-        return Ok(None);
-    }
-    verify(b2, &file).await?;
-    Ok(Some(listing_match(bucket, &file)))
-}
-
-async fn listing_for_episode(
-    b2: &B2,
-    e: &Episode,
-    media_identity: &str,
-    object_name: &str,
-) -> Outcome<Option<Value>> {
-    let Some(existing) = b2.find(object_name).await? else {
-        return Ok(None);
-    };
-    if !file_belongs_to_episode(&existing, e, media_identity) {
-        return Ok(None);
-    }
-    verify(b2, &existing).await?;
-    Ok(Some(existing))
-}
-
-pub async fn reconcile_tracked_listing(state: &AppState, e: &Episode) -> Outcome<TrackedListing> {
-    let settings = state.db.settings()?;
-    let c = &settings.series[&e.series];
-    let media = e
-        .media
-        .get("audio")
-        .ok_or_else(|| Failure::permanent("Select podcast audio first."))?;
-    let remote = e.remote.get("audio").ok_or_else(|| {
-        Failure::permanent("This episode has no tracked Backblaze audio to verify.")
-    })?;
-    let d = derive(e, &settings);
-    let b2 = B2::connect(state, &c.bucket).await?;
-    if let Some(found) = matches_tracked(&b2, e, remote, &media.identity, &c.bucket).await? {
-        return Ok(TrackedListing::Valid(found));
-    }
-    if remote.object_name != d.object_name {
-        if let Some(file) = listing_for_episode(&b2, e, &media.identity, &d.object_name).await? {
-            return resource(&file, e, d.suggested_audio_url).map(TrackedListing::Relinked);
+// Require consecutive complete MPEG Layer III frames after the optional ID3v2 tag.
+fn valid_mp3(body: &[u8]) -> bool {
+    let mut offset = 0;
+    if body.starts_with(b"ID3") {
+        if body.len() < 10 || body[6..10].iter().any(|b| b & 0x80 != 0) {
+            return false;
         }
+        let size = body[6..10]
+            .iter()
+            .fold(0usize, |size, b| (size << 7) | *b as usize);
+        offset = 10
+            + size
+            + if body[3] == 4 && body[5] & 0x10 != 0 {
+                10
+            } else {
+                0
+            };
     }
-    for old in &remote.previous {
-        if old.object_name.is_empty() || old.object_name == remote.object_name {
-            continue;
+    let mut frames = 0;
+    while offset < body.len() {
+        let remaining = &body[offset..];
+        if frames >= 2
+            && ((remaining.len() == 128 && remaining.starts_with(b"TAG"))
+                || remaining.iter().all(|b| *b == 0))
+        {
+            return true;
         }
-        if let Some(file) = listing_for_episode(&b2, e, &media.identity, &old.object_name).await? {
-            return resource(&file, e, d.suggested_audio_url).map(TrackedListing::Relinked);
+        if remaining.len() < 4 {
+            return false;
         }
+        let h = &remaining[..4];
+        let version = (h[1] >> 3) & 3;
+        let bitrate_index = (h[2] >> 4) as usize;
+        let sample_index = ((h[2] >> 2) & 3) as usize;
+        if h[0] != 0xff
+            || h[1] & 0xe0 != 0xe0
+            || version == 1
+            || (h[1] >> 1) & 3 != 1
+            || bitrate_index == 0
+            || bitrate_index == 15
+            || sample_index == 3
+        {
+            return false;
+        }
+        let bitrate = if version == 3 {
+            [
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+            ][bitrate_index]
+        } else {
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][bitrate_index]
+        };
+        let sample_rate = [44100, 48000, 32000][sample_index]
+            / if version == 3 {
+                1
+            } else if version == 2 {
+                2
+            } else {
+                4
+            };
+        let length = (if version == 3 { 144000 } else { 72000 }) * bitrate / sample_rate
+            + ((h[2] >> 1) & 1) as usize;
+        if length > remaining.len() {
+            return false;
+        }
+        offset += length;
+        frames += 1;
     }
-    Err(Failure::permanent(format!(
-        "No file with this episode’s metadata is listed at “{}” or “{}” in bucket “{}”. The Backblaze web UI only shows files when you open that bucket and search the full path (folders included). After a title change, wait for **Audio filename** and cleanup, or use Upload again.",
-        remote.object_name, d.object_name, c.bucket
-    )))
-}
-
-pub fn listing_match_message(found: &ListingMatch) -> String {
-    format!(
-        "API listing: bucket “{}”, path “{}”, file ID {}, {:} bytes. In Backblaze, open that bucket and search this exact path (not the public podcast URL).",
-        found.bucket, found.object_name, found.file_id, found.bytes,
-    )
+    frames >= 2
 }
 
 fn trusted_upload_url(value: &str) -> Outcome<url::Url> {
@@ -444,5 +442,25 @@ mod upload_url_tests {
         ] {
             assert!(trusted_upload_url(value).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod audio_verification_tests {
+    use super::valid_mp3;
+
+    #[test]
+    fn validates_frames_and_rejects_error_pages_and_truncated_audio() {
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let audio = frame.repeat(3);
+        assert!(valid_mp3(&audio));
+        assert!(!valid_mp3(b"<html>Not found</html>"));
+        assert!(!valid_mp3(b"ID3"));
+        assert!(!valid_mp3(&audio[..audio.len() - 1]));
+        let mut tagged = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        tagged.extend_from_slice(&audio);
+        assert!(valid_mp3(&tagged));
+        assert!(!valid_mp3(&frame));
     }
 }

@@ -1,5 +1,6 @@
 mod auth;
 mod credential_slots;
+mod diagnostics;
 mod domain;
 mod integrations;
 mod jobs;
@@ -363,6 +364,16 @@ async fn inspect_squarespace_template(
     Ok(format!("Read-only template inspection saved locally: {} ({item}). No post was duplicated, changed, or published. Field mapping still needs verification against this site's saved layout.",template["post"]["title"].as_str().unwrap_or("Untitled")))
 }
 #[tauri::command]
+async fn inspect_squarespace_schedule(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<String> {
+    state
+        .squarespace
+        .inspect_schedule(&state.db.get(&id)?, &state.db.settings()?)
+        .await
+}
+#[tauri::command]
 fn cancel_squarespace(state: State<'_, Arc<AppState>>) {
     state.squarespace.cancel_connect();
 }
@@ -391,51 +402,25 @@ async fn recheck_backblaze_audio(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<EpisodeView> {
-    auth::ready()
-        .then_some(())
-        .ok_or("Unlock credentials first")?;
-    auth::get("b2-key-id")?;
-    auth::get("b2-application-key")?;
-    let settings = state.db.settings()?;
     let episode = state.db.get(&id)?;
-    if episode.remote.contains_key("audio") {
-        match integrations::backblaze::reconcile_tracked_listing(&state, &episode).await {
-            Ok(integrations::backblaze::TrackedListing::Valid(found)) => {
-                let message = integrations::backblaze::listing_match_message(&found);
-                state.db.update(&id, |e| {
-                    let op = e.operations.entry("audio".into()).or_default();
-                    op.status = "Synchronized".into();
-                    op.message = message;
-                    Ok(())
-                })?;
-            }
-            Ok(integrations::backblaze::TrackedListing::Relinked(resource)) => {
-                state.db.update(&id, |e| {
-                    e.remote.insert("audio".into(), resource);
-                    let op = e.operations.entry("audio".into()).or_default();
-                    op.status = "Synchronized".into();
-                    op.message =
-                        "Relinked to the file listed at this episode’s current Backblaze path."
-                            .into();
-                    Ok(())
-                })?;
-                let refreshed = state.db.get(&id)?;
-                sync::plan(&state, &refreshed, &settings)?;
-            }
-            Err(error) => {
-                let message = error.message;
-                state.db.update(&id, |e| {
-                    e.remote.remove("audio");
-                    let op = e.operations.entry("audio".into()).or_default();
-                    op.status = "Failed".into();
-                    op.message = message;
-                    Ok(())
-                })?;
-                let refreshed = state.db.get(&id)?;
-                sync::plan(&state, &refreshed, &settings)?;
-            }
-        }
-    }
+    let remote = episode
+        .remote
+        .get("audio")
+        .ok_or("This episode has no audio URL to verify.")?;
+    let expected = episode
+        .media
+        .get("audio")
+        .map(|m| m.size)
+        .unwrap_or(remote.bytes);
+    integrations::backblaze::verify_public_audio(&remote.url, expected)
+        .await
+        .map_err(|error| error.message)?;
+    state.db.update(&id, |e| {
+        let op = e.operations.entry("audio".into()).or_default();
+        op.status = "Synchronized".into();
+        op.message = "Valid".into();
+        Ok(())
+    })?;
     let settings = state.db.settings()?;
     Ok(view(state.db.get(&id)?, &settings))
 }
@@ -449,10 +434,25 @@ fn resume_review(
     auth::ready()
         .then_some(())
         .ok_or("Unlock credentials first")?;
-    if review_resume::supports(&operation) {
-        auth::get("b2-key-id")?;
-        auth::get("b2-application-key")?;
-    }
+    let fingerprint = if operation == "squarespace" {
+        state.squarespace.require_verified_session()?;
+        let e = state.db.get(&id)?;
+        let settings = state.db.settings()?;
+        let plan =
+            integrations::squarespace_plan::plan(&e, &settings, &domain::derive(&e, &settings));
+        if !plan.blockers.is_empty() {
+            return Err(plan.blockers.join(" "));
+        }
+        Some(integrations::squarespace_plan::draft_fingerprint(
+            &e, &settings,
+        ))
+    } else {
+        if review_resume::supports(&operation) {
+            auth::get("b2-key-id")?;
+            auth::get("b2-application-key")?;
+        }
+        None
+    };
     review_resume::apply(
         &state.db,
         &id,
@@ -462,6 +462,7 @@ fn resume_review(
         } else {
             review_resume::ReviewResumeAction::Reconcile
         },
+        fingerprint,
     )?;
     let _ = state.handle.emit("episode-changed", &id);
     Ok(())
@@ -536,6 +537,30 @@ async fn export_workspace(state: State<'_, Arc<AppState>>) -> Result<()> {
     }
     Ok(())
 }
+#[tauri::command]
+async fn export_diagnostics(state: State<'_, Arc<AppState>>) -> Result<()> {
+    let data = state.db.sync_diagnostics()?;
+    let handle = state.handle.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .dialog()
+            .file()
+            .set_file_name("orlofsky-sync-diagnostics.json")
+            .add_filter("JSON", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| "Export dialog failed")?;
+    if let Some(path) = path {
+        tokio::fs::write(
+            path.into_path().map_err(|_| "Choose a local file")?,
+            serde_json::to_vec_pretty(&data).map_err(|_| "Cannot serialize diagnostics")?,
+        )
+        .await
+        .map_err(|_| "Cannot save diagnostics")?;
+    }
+    Ok(())
+}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -596,6 +621,7 @@ pub fn run() {
             ensure_squarespace_connection,
             cancel_squarespace,
             inspect_squarespace_template,
+            inspect_squarespace_schedule,
             save_squarespace_draft,
             test_connection,
             recheck_backblaze_audio,
@@ -603,7 +629,8 @@ pub fn run() {
             retry_operation,
             submit_torah,
             open_link,
-            export_workspace
+            export_workspace,
+            export_diagnostics
         ])
         .run(tauri::generate_context!())
         .expect("Cannot run publishing studio");

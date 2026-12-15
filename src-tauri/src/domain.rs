@@ -602,7 +602,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     let recorded_at = publication(&e.date, &e.time, &e.timezone)?;
     let d = derive(e, s);
     Ok(TorahSnapshot {
-        title: d.title,
+        title: e.title.trim().to_owned(),
         description: d.description,
         publication: e.publish_at.clone(),
         recorded_at,
@@ -657,7 +657,7 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
         ready: reasons.is_empty(),
         reasons,
         changed_fields: changes,
-        title: d.title,
+        title: e.title.trim().to_owned(),
         description: d.description,
         publication: e.publish_at.clone(),
         stage: e

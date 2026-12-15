@@ -1,14 +1,34 @@
 //! Main-show block mapping from the supplied draft-save HAR. No guessed scheduling state.
 use crate::{domain::Result, integrations::squarespace_plan::SquarespacePlan};
 use serde_json::{json, Value};
+fn same_json_string(value: &Value, expected: &str) -> bool {
+    value.as_str() == Some(expected)
+}
+
 pub(super) fn main_draft(mut post: Value, source: &str, plan: &SquarespacePlan) -> Result<Value> {
-    let id = post["id"].as_str().ok_or("Duplicate post ID missing")?;
-    if id == source
-        || post["collectionId"] != plan.collection_id
-        || post["body"]["layout"]["collectionId"] != plan.collection_id
-        || post["body"]["layout"]["contentItemId"] != id
-    {
-        return Err("Duplicate identity/layout does not match this episode. The source post will not be edited.".into());
+    let id = post["id"]
+        .as_str()
+        .ok_or("Duplicate post ID missing")?
+        .to_string();
+    if id == source {
+        return Err("The saved Squarespace target is the template post, not a duplicate copy. Remove the local episode’s saved duplicate in Squarespace (or create a new duplicate) before scheduling.".into());
+    }
+    if !same_json_string(&post["collectionId"], &plan.collection_id) {
+        return Err(format!(
+            "This duplicate’s collection does not match the configured main-show collection ({}).",
+            plan.collection_id
+        ));
+    }
+    let layout = post
+        .get_mut("body")
+        .and_then(|body| body.get_mut("layout"))
+        .filter(|layout| layout.is_object())
+        .ok_or("Unsupported Squarespace body layout")?;
+    if !same_json_string(&layout["collectionId"], &plan.collection_id) {
+        layout["collectionId"] = json!(&plan.collection_id);
+    }
+    if !same_json_string(&layout["contentItemId"], &id) {
+        layout["contentItemId"] = json!(&id);
     }
     if plan.video_id.len() != 11
         || !plan
@@ -281,6 +301,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("&lt;script&gt;"));
+    }
+    #[test]
+    fn malformed_layout_is_rejected_without_panicking() {
+        for layout in [json!(null), json!("invalid"), json!([])] {
+            let mut post = fixture();
+            post["body"]["layout"] = layout;
+            assert!(main_draft(post, "222222222222222222222222", &plan()).is_err());
+        }
+    }
+    #[test]
+    fn repairs_duplicate_layout_still_pointing_at_template() {
+        let mut post = fixture();
+        post["body"]["layout"]["contentItemId"] = json!("222222222222222222222222");
+        assert!(main_draft(post, "222222222222222222222222", &plan()).is_ok());
+        let mut bad = fixture();
+        bad["id"] = json!("222222222222222222222222");
+        assert!(main_draft(bad, "222222222222222222222222", &plan()).is_err());
     }
     #[test]
     fn refuses_source_identity_missing_footer_and_ambiguous_audio() {

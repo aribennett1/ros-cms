@@ -38,6 +38,11 @@ const REVIEW_RESUME: Record<
     retry: "Retry rename",
     hint: "No manual IDs needed — the app verifies the destination object name in Backblaze.",
   },
+  squarespace: {
+    reconcile: "Draft and thumbnail are in Squarespace",
+    retry: "Retry thumbnail upload",
+    hint: "Confirm after checking that the saved duplicate has the intended thumbnail. Retry sends the thumbnail again using the saved duplicate ID.",
+  },
 };
 const derived = (episode: EpisodeView, _settings: Settings) => episode.computed;
 const root = document.querySelector<HTMLDivElement>("#app")!;
@@ -282,7 +287,7 @@ Podcast title: ${esc(p.title)}
 File size: ${esc(p.fileSize || "Waiting for upload")}
 URL slug: ${esc(p.slug)}
 Thumbnail: ${esc(p.thumbnailName)}
-Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${e.series === "main" ? `<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule main episode on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>` : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
+Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${e.series === "main" ? `<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule main episode on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>` : ""}${e.remote.squarespace ? '<button data-action="inspect-squarespace-schedule">Check saved schedule</button><p id="squarespace-schedule-readback" aria-live="polite"></p>' : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
 }
 function operations(e) {
   const keys = [
@@ -334,7 +339,7 @@ function remoteLinks(e) {
           ? `<p class="danger-text">Title changed: tracked path is “${esc(tracked)}”, but the current title expects “${esc(expected)}”. The app copies to the new path via <strong>Audio filename</strong>, then deletes the old name after <strong>Backblaze original file cleanup</strong>. Neither name may appear until those rows finish.</p>`
           : "";
       const verifyBtn = e.remote.audio
-        ? '<button data-action="recheck-backblaze" data-id="audio">Verify on Backblaze</button><p class="meta">Checks the tracked path and the current title path in the bucket (not the Backblaze web UI cache). Relinks or re-queues upload if needed.</p>'
+        ? '<button data-action="recheck-backblaze" data-id="audio">Verify audio URL</button><p class="meta">Downloads the resulting MP3 URL and checks HTTP 200, MP3 content, and the expected file size.</p>'
         : "";
       return `<div class="meta">Audio size</div><span class="url">${e.media.audio ? e.media.audio.size.toLocaleString() + " bytes" : "No audio selected"}</span><div class="meta">Current title path (search in B2)</div><span class="url">${esc(expected)}</span>${tracked ? `<div class="meta">Tracked path (saved in this Mac)</div><span class="url">${esc(tracked)}</span><div class="meta">Backblaze file ID</div><span class="url">${esc(e.remote.audio.id)}</span>` : ""}<div class="meta">Series bucket (Settings)</div><span class="url">${esc(state.settings.series[e.series]?.bucket || "—")}</span><div class="meta">MP3 filename only</div><span class="url">${esc(d.filename)}</span><div class="meta">Public URL prefix</div><span class="url">${esc(d.suggestedAudioUrl)}</span>${pathDrift}${verifyBtn}`;
     })()
@@ -460,7 +465,7 @@ function settingsScreen() {
     )
     .join(
       "",
-    )}<section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
+    )}<section class="card"><h2>Sync diagnostics</h2><p>Export recent sync stages and provider status checks to investigate stalled operations. Credentials and raw provider responses are excluded.</p><button data-action="export-diagnostics">Export sync diagnostics</button></section><section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
 }
 function vaultPasswordForm(id: string) {
   return `<form id="${id}"><label class="field"><span>Vault password</span><input type="password" name="vaultPassword" autocomplete="${credentialStorage.encryptedFile ? "current-password" : "new-password"}" required autofocus></label>${credentialStorage.encryptedFile ? "" : '<label class="field"><span>Confirm password</span><input type="password" name="vaultConfirm" autocomplete="new-password" required></label><p>Enter service credentials or reconnect after creating the file.</p>'}<p class="vault-error danger-text" role="alert">${esc(vaultError)}</p><button type="submit" ${vaultBusy ? "disabled" : ""}>${vaultBusy ? "Unlocking…" : credentialStorage.encryptedFile ? "Unlock vault" : "Create encrypted vault"}</button></form>`;
@@ -747,6 +752,13 @@ root.addEventListener("click", async (event) => {
         render();
         notify("File selected. Background uploads are queued.");
       }
+    } else if (action === "inspect-squarespace-schedule") {
+      await pendingSaves;
+      const message = await invoke<string>("inspect_squarespace_schedule", {
+        id: state.active,
+      });
+      const result = document.querySelector("#squarespace-schedule-readback");
+      if (result) result.textContent = message;
     } else if (action === "submit-torah") {
       const episodeId = state.active;
       await pendingSaves;
@@ -760,6 +772,7 @@ root.addEventListener("click", async (event) => {
       );
     } else if (action === "recheck-backblaze") {
       const episodeId = state.active;
+      await pendingSaves;
       const updated = await invoke<EpisodeView>("recheck_backblaze_audio", {
         id: episodeId,
       });
@@ -776,16 +789,29 @@ root.addEventListener("click", async (event) => {
       action === "resume-review-reconcile" ||
       action === "resume-review-retry"
     ) {
+      const episodeId = state.active;
+      await pendingSaves;
+      if (!state.saved)
+        throw new Error("Resolve the local save error before continuing.");
       const reupload = action === "resume-review-retry";
+      if (id === "squarespace") {
+        if (squarespaceBusy) return;
+        button.setAttribute("disabled", "");
+        await ensureSquarespaceConnection();
+      }
       await invoke("resume_review", {
-        id: state.active,
+        id: episodeId,
         operation: id,
         reupload,
       });
       notify(
-        reupload
-          ? "Upload queued. The worker will start when credentials are unlocked."
-          : "Backblaze check queued. No manual IDs are required.",
+        id === "squarespace"
+          ? reupload
+            ? "Thumbnail retry queued on the saved duplicate."
+            : "Squarespace draft work queued. The saved duplicate will be reused."
+          : reupload
+            ? "Upload queued. The worker will start when credentials are unlocked."
+            : "Backblaze check queued. No manual IDs are required.",
       );
     } else if (action === "retry") {
       if (id === "squarespace") {
@@ -869,7 +895,10 @@ root.addEventListener("click", async (event) => {
       }
       notify("Credential removed from storage.");
     } else if (action === "link") await invoke("open_link", { url: id });
-    else if (action === "export") {
+    else if (action === "export-diagnostics") {
+      await invoke("export_diagnostics");
+      notify("Sync diagnostics export finished.");
+    } else if (action === "export") {
       await pendingSaves;
       await invoke("export_workspace");
       notify("Workspace export finished.");
@@ -1120,10 +1149,21 @@ async function handleMediaDrop(payload: {
   document
     .querySelectorAll(".upload.drag-over")
     .forEach((el) => el.classList.remove("drag-over"));
-  if (state.screen !== "editor" || !state.active || !payload.position) return;
+  if (
+    payload.type === "leave" ||
+    state.screen !== "editor" ||
+    !state.active ||
+    !payload.position
+  )
+    return;
   const { x, y } = payload.position;
+  // Wry's macOS drag handler reports AppKit points, already in CSS pixels.
+  // Other desktop backends report physical pixels.
+  const scale = navigator.platform.startsWith("Mac")
+    ? 1
+    : window.devicePixelRatio;
   const target = document
-    .elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio)
+    .elementFromPoint(x / scale, y / scale)
     ?.closest<HTMLElement>("[data-drop-kind]");
   if (!target) return;
   if (payload.type !== "drop") {

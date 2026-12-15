@@ -12,3 +12,8 @@ CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state,next_attempt);
 PRAGMA user_version = 1;
 
 CREATE TABLE IF NOT EXISTS squarespace_templates (collection_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, document TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS sync_diagnostics (
+ id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, episode_id TEXT NOT NULL,
+ operation TEXT NOT NULL, event TEXT NOT NULL, details TEXT NOT NULL
+);

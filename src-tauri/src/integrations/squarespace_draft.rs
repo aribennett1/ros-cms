@@ -8,6 +8,45 @@ use crate::{
 };
 type Outcome<T> = std::result::Result<T, Failure>;
 impl Squarespace {
+    pub async fn inspect_schedule(&self, e: &Episode, settings: &Settings) -> Result<String> {
+        let _guard = self.operation.lock().await;
+        let mut session = self.saved()?;
+        let resource = e
+            .remote
+            .get("squarespace")
+            .ok_or("This episode has no saved Squarespace post.")?;
+        let post = self
+            .full_draft_post(
+                &settings.series[&e.series].collection_id,
+                &resource.id,
+                &mut session,
+            )
+            .await
+            .map_err(|f| f.message)?;
+        let requested = e
+            .publish_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .ok_or("Choose a publication time first.")?
+            .timestamp_millis();
+        let actual = timestamp_millis(&post["publishOn"]);
+        let zone: chrono_tz::Tz = e
+            .timezone
+            .parse()
+            .map_err(|_| "Unknown publication timezone")?;
+        let local = |millis| {
+            chrono::DateTime::from_timestamp_millis(millis)
+                .map(|dt| {
+                    dt.with_timezone(&zone)
+                        .format("%Y-%m-%d %I:%M:%S %p %Z")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "invalid timestamp".into())
+        };
+        Ok(format!("Requested: {}. Squarespace saved: {}. Difference: {} seconds. Saved publishOn: {}. This check did not change the post.",
+            local(requested), actual.map(local).unwrap_or_else(|| "missing/invalid".into()),
+            actual.map(|v| ((v-requested) as f64 / 1000.).to_string()).unwrap_or_else(|| "unknown".into()), post["publishOn"]))
+    }
     async fn draft_read(&self, path: &str, session: &mut Session) -> Outcome<Value> {
         let route = path.split('?').next().unwrap_or(path);
         let response = self.get(path, session).await.map_err(Failure::transient)?;
@@ -374,18 +413,30 @@ impl Squarespace {
             post = self
                 .full_draft_post(&p.collection_id, &id, &mut session)
                 .await?;
-            let cover = post["coverImageUrl"].as_str().unwrap_or("");
-            if crate::integrations::trusted_url(cover, "squarespace-cdn.com").is_ok()
-                && cover != previous
-                && post["mainImageId"].as_str().is_some_and(|v| !v.is_empty())
-            {
+            if thumbnail_ready(&post, previous) {
                 ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let cover = post["coverImageUrl"].as_str().unwrap_or("");
+        let cover_host = url::Url::parse(cover)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        db.record_sync(
+            job,
+            "thumbnail_readback",
+            json!({
+                "duplicateId":id,"ready":ready,"coverHost":cover_host,
+                "coverChanged":cover != previous,"coverPresent":!cover.is_empty(),
+                "mainImageIdPresent":post["mainImageId"].as_str().is_some_and(|v| !v.is_empty()),
+                "responseFields":post.as_object().map(|o| o.keys().collect::<Vec<_>>()),
+            }),
+        );
         if !ready {
-            return Err(Failure::waiting("Squarespace is still processing the new draft thumbnail. The existing duplicate will be reused."));
+            return Err(Failure::waiting(format!("Squarespace draft {id}: thumbnail pending (host={}, changed={}, image ID present={}, optional). The existing duplicate will be reused. Export sync diagnostics in Settings if this persists.",
+                cover_host.as_deref().unwrap_or("missing"), cover != previous,
+                post["mainImageId"].as_str().is_some_and(|v| !v.is_empty()))));
         }
         if !editable_destination(&post) {
             return Err(Failure::permanent(
@@ -405,6 +456,12 @@ impl Squarespace {
         let checked = self
             .full_draft_post(&p.collection_id, &id, &mut session)
             .await?;
+        db.record_sync(job, "schedule_readback", json!({
+            "duplicateId":id,"requestedPublishOn":payload["publishOn"],
+            "savedPublishOn":checked["publishOn"],"requestedPublication":p.publish_at,
+            "publicationTimezone":e.timezone,
+            "differenceMillis":timestamp_millis(&checked["publishOn"]).zip(timestamp_millis(&payload["publishOn"])).map(|(a,b)|a-b),
+        }));
         verify_draft_readback(&payload, &checked)?;
         db.update(&e.id, |latest| {
             let saved = latest
@@ -455,6 +512,33 @@ fn checked_write_status(status: reqwest::StatusCode) -> Outcome<()> {
     }
     Err(Failure::permanent(format!("Squarespace rejected the draft operation (HTTP {}). Test the connection and inspect the saved draft before retrying.",status.as_u16())))
 }
+fn thumbnail_ready(post: &Value, previous: &str) -> bool {
+    let cover = post["coverImageUrl"].as_str().unwrap_or("");
+    let trusted = ["squarespace-cdn.com", "static1.squarespace.com"]
+        .iter()
+        .any(|host| crate::integrations::trusted_url(cover, host).is_ok());
+    // Live 7.0 text-post responses omit mainImageId even after image processing.
+    // The persisted upload checkpoint plus a new trusted cover URL establishes readiness.
+    trusted && !cover.is_empty() && cover != previous
+}
+
+fn timestamp_millis(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && v.fract() == 0. && v.abs() < 9_007_199_254_740_992.)
+                .map(|v| v as i64)
+        })
+}
+fn same_schedule(expected: &Value, actual: &Value) -> bool {
+    timestamp_millis(expected)
+        .zip(timestamp_millis(actual))
+        .is_some_and(|(a, b)| a.div_euclid(1000) == b.div_euclid(1000))
+}
+
 fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
     for field in [
         "id",
@@ -465,11 +549,13 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
         "authorId",
         "coverImageUrl",
         "mainImageId",
-        "publishOn",
     ] {
         if expected[field] != actual[field] {
             return Err(Failure::permanent(format!("Saved draft readback did not match {field}. Inspect the existing duplicate; it will not be created again.")));
         }
+    }
+    if !same_schedule(&expected["publishOn"], &actual["publishOn"]) {
+        return Err(Failure::permanent(format!("Squarespace schedule mismatch: requested publishOn={}, saved publishOn={}. Use Check saved schedule to compare both times in the episode timezone. The existing duplicate is retained.",expected["publishOn"],actual["publishOn"])));
     }
     if actual["workflowState"] != 2 || expected["body"]["layout"] != actual["body"]["layout"] {
         return Err(Failure::permanent("Saved draft content/state readback did not match. Inspect the existing duplicate; the scheduled state and time must match."));
@@ -480,6 +566,76 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_readback_normalizes_json_numbers_and_ignores_only_subsecond_differences() {
+        let wanted = json!(1798812000000i64);
+        for actual in [
+            json!(1798812000000.0),
+            json!("1798812000000"),
+            json!(1798812000901i64),
+        ] {
+            assert!(same_schedule(&wanted, &actual));
+        }
+        for actual in [
+            json!(1798812001000i64),
+            json!(1798837200000i64),
+            json!(null),
+            json!("invalid"),
+        ] {
+            assert!(!same_schedule(&wanted, &actual));
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_inspection_reads_existing_post_and_displays_selected_timezone_without_writes()
+    {
+        let (_dir, _db, mut e, settings, _job, mut adapter) = setup();
+        e.timezone = "America/New_York".into();
+        e.publish_at = Some("2027-01-01T14:00:00Z".into());
+        e.remote.insert(
+            "squarespace".into(),
+            Resource {
+                id: DUPLICATE.into(),
+                ..Default::default()
+            },
+        );
+        let mut saved = fixture(true);
+        saved["publishOn"] = json!(1798812000901i64);
+        let (api, server) = server(vec![step(
+            "GET",
+            &format!("/api/content/blogs/{COLLECTION}/text-posts/{DUPLICATE}"),
+            saved,
+        )])
+        .await;
+        adapter.api = api;
+        let message = adapter.inspect_schedule(&e, &settings).await.unwrap();
+        assert!(message.contains("2027-01-01 09:00:00 AM EST"));
+        assert!(message.contains("Difference: 0.901 seconds"));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "GET");
+    }
+
+    #[test]
+    fn thumbnail_check_accepts_both_image_hosts_but_requires_a_new_image() {
+        for host in ["images.squarespace-cdn.com", "static1.squarespace.com"] {
+            let cover = format!("https://{host}/content/new.jpg");
+            let post = json!({"coverImageUrl":cover,"mainImageId":"image-id"});
+            assert!(thumbnail_ready(
+                &post,
+                "https://images.squarespace-cdn.com/old.jpg"
+            ));
+            assert!(!thumbnail_ready(&post, &cover));
+        }
+        assert!(!thumbnail_ready(
+            &json!({"coverImageUrl":"https://static1.squarespace.com.evil.test/new.jpg","mainImageId":"image-id"}),
+            "old"
+        ));
+        assert!(thumbnail_ready(
+            &json!({"coverImageUrl":"https://static1.squarespace.com/new.jpg"}),
+            "old"
+        ));
+    }
     use crate::{
         auth::CredentialStore,
         domain::{Episode, Media},
@@ -509,6 +665,7 @@ mod tests {
         ))
         .unwrap();
         if new_image {
+            v.as_object_mut().unwrap().remove("mainImageId");
             v["coverImageUrl"] =
                 json!("https://images.squarespace-cdn.com/content/fixture/new.png");
         }

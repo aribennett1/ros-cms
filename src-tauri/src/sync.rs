@@ -144,8 +144,16 @@ pub async fn worker(state: Arc<AppState>) {
     }
 }
 async fn run(state: Arc<AppState>, mut job: Job) {
+    state
+        .db
+        .record_sync(&job, "attempt_started", json!({"attempts":job.attempts}));
     let outcome = execute(state.clone(), &mut job).await;
     complete(&mut job, outcome);
+    state.db.record_sync(
+        &job,
+        "attempt_finished",
+        json!({"state":job.state,"attempts":job.attempts,"nextAttempt":job.next_attempt,"message":job.message}),
+    );
     let _ = state.db.save_job(&job);
     let settings = state.db.settings().ok();
     let _ = state.db.update(&job.episode_id, |e| {
@@ -181,7 +189,11 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         if stale && job.state == "Completed" {
             op.status = "Changes pending".into();
         }
-        op.message = if job.operation == "squarespace" && job.state == "Completed" {
+        op.message = if matches!(job.operation.as_str(), "audio" | "audioRename")
+            && job.state == "Completed"
+        {
+            "Valid".into()
+        } else if job.operation == "squarespace" && job.state == "Completed" {
             "Scheduled state, publication time, and content verified on Squarespace.".into()
         } else if job.operation == "audioCleanup" && job.state == "Completed" {
             "Original Backblaze file versions were deleted after verifying the renamed audio copy."
@@ -236,6 +248,8 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
     match job.operation.as_str() {
         "audio" | "audioRename" => {
             let result = backblaze::run(state.clone(), job, &e).await?;
+            let expected = e.media.get("audio").map(|m| m.size).unwrap_or(result.bytes);
+            backblaze::verify_public_audio(&result.url, expected).await?;
             state.db.update(&e.id, |e| {
                 e.remote.insert("audio".into(), result);
                 Ok(())

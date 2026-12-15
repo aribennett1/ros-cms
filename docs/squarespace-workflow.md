@@ -107,7 +107,7 @@ The supplied main-episode HAR confirms these requests:
 
 The captured body has a `body.layout.rows[].columns[].blocks[]` layout. The YouTube iframe is `website.components.embed.value.html`. The audio block is `website.components.audio.value`, with `audioAssetExternalUrl`, `audioAssetLength`, `title`, `iTunesTitle`, `iTunesEpisode`, `iTunesSummary`, and the rich-text `iTunesEpisodeNote`. Main-show sponsorship and the complete footer are **separate text blocks**. The mapper replaces the block immediately before the recognizable footer and preserves the footer block exactly. Unknown fields, artist, author, subtitle, design/transforms, categories, tags, and unedited blocks are preserved.
 
-The main editor now offers **Schedule main episode on Squarespace**. This is an explicit queued operation; selecting media and editing fields do not create Squarespace posts automatically. It checks YouTube ownership, validates the template layout, copies once, persists the duplicate ID, replaces the duplicate's image, re-reads its current image metadata, and saves the mapped post. Refetching image metadata avoids copying the old cover URL back over the newly uploaded image. Success requires readback of scheduled state `2`, exact `publishOn` milliseconds, fields, body layout, and image metadata. The original source post is never the update target. Repeated clicks while pending/running are rejected; known duplicate/image checkpoints are reused after later failures. An uncertain copy response is held for remote review instead of automatically copying again.
+The main editor now offers **Schedule main episode on Squarespace**. This is an explicit queued operation; selecting media and editing fields do not create Squarespace posts automatically. It checks YouTube ownership, validates the template layout, copies once, persists the duplicate ID, replaces the duplicate's image, re-reads its current image metadata, and saves the mapped post. Refetching image metadata avoids copying the old cover URL back over the newly uploaded image. Success requires readback of scheduled state `2`, equivalent `publishOn` timestamps to the second, fields, body layout, and image metadata. The original source post is never the update target. Repeated clicks while pending/running are rejected; known duplicate/image checkpoints are reused after later failures. An uncertain copy response is held for remote review instead of automatically copying again.
 
 The supplied export contains request bodies but **no response body text**. Response shapes and full live behavior therefore remain unverified. The implementation accepts only a clearly identified new duplicate, a full matching post, and matching readback; unexpected responses stop with the saved checkpoints. A synthetic fixture preserves the recorded block schema while replacing account/content IDs, URLs, and text. Tests use only local HTTP fixtures; no production draft was created or changed during development.
 
@@ -116,3 +116,14 @@ The additional scheduled-save recording confirms `workflowState: 2` and `publish
 Connection repair reuses a verified encrypted session or checks the saved session in app-owned Chrome with simultaneous browser/native reads before retry. Authentication failures pause the job without consuming retries. The encrypted credential password dialog opens on startup; Work offline leaves credential-dependent jobs paused.
 
 Source discovery now uses the complete `fields` projection from the successful browser recording. Failed reads report the HTTP status and endpoint path, excluding query strings and raw provider bodies. HTTP 401/403, login-required JSON, and CSRF rejection pause for authentication; HTTP 429 and server errors use bounded retries. Other failures retain source/duplicate checkpoints and identify the failed read instead of a generic draft-read error.
+
+### Schedule readback diagnostics
+
+The episode's **Check saved schedule** button reads its existing duplicate without
+saving it. Requested and saved times are displayed in the episode timezone, with
+raw `publishOn` and the difference in seconds. Save diagnostics record both raw
+timestamps and the selected timezone. Verification accepts equivalent JSON numeric
+representations and differences within the same second; a whole-second or larger
+schedule change still fails. This avoids treating retained subsecond timestamp
+precision as a different publication time. Timezone offsets are never corrected
+with a fixed-hour subtraction.

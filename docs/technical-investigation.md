@@ -85,3 +85,24 @@ Automated tests cover cookie scope/HttpOnly handling, header injection rejection
 Google rejected the initial debug-enabled sign-in window with “This browser or app may not be secure.” Connect now first launches the dedicated profile without debugging, waits for the user to finish sign-in and quit that Chrome instance, then reopens the profile with CDP for scoped capture and the existing overlapping read checks. Google login acceptance and normal-browser coexistence remain live verification requirements; no automation-detection overrides or account-security changes are used.
 
 The main-show HAR now establishes `/api/content/copy/item` with `copyWorkflowState=4`, duplicate-only `/main-image` replacement, and full post PUT with draft state 4. The implemented explicit draft job preserves IDs/checkpoints, maps the observed component layout, keeps the footer, refetches new thumbnail metadata, and requires matching draft readback. The HAR omitted response bodies, so strict response handling remains to be verified live. Neither this capture nor the implementation establishes native scheduling. See [squarespace-workflow.md](squarespace-workflow.md) for the complete mapping and limitations.
+
+## Sync diagnostics
+
+Settings → **Export sync diagnostics** saves the latest 2,000 diagnostic events from
+SQLite. Events include UTC timestamps, episode/job IDs, operation, attempt outcomes,
+Squarespace thumbnail host/change/ID checks, and Torah Anytime upload IDs and
+`upload_completed` values. Credential values, cookies, authorization headers, upload
+session URLs, and full provider response bodies are excluded. Capture an export
+after reproducing a stalled operation; collection starts with this app version and
+cannot reconstruct earlier provider responses.
+
+New Torah Anytime imports use the readable episode title with an `.mp4` extension,
+matching the working script’s upload-name contract. Saved checkpoints and legacy `ros-<episode>-<drive>.mp4` uploads are retained,
+and subsequent polls use the saved upload ID. A filename alone does not establish
+whether Drive ingestion succeeded; completion accepts the provider's boolean
+`upload_completed: true` or numeric `upload_completed: 1` in both ingestion and final
+submission checks. Torah Anytime lecture titles use the episode title without an
+episode-number suffix; YouTube and Squarespace retain `(Ep. {number})`. Squarespace accepts HTTPS thumbnail URLs on both
+`squarespace-cdn.com` and `static1.squarespace.com`, while still requiring a changed
+cover after the saved thumbnail-upload checkpoint before saving content. Live 7.0
+post responses omit `mainImageId`; it is optional.
