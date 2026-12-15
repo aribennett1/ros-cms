@@ -234,6 +234,9 @@ fn lecture_payload(submission: &TorahSubmission, thumbnail: Value) -> Value {
     let s = &submission.snapshot;
     let c = &s.config;
     let mut payload = json!({"title":s.title,"desc":s.description,"title_rtl":false,"date_recorded":s.recorded_at.as_ref().unwrap_or(&submission.requested_at),"speaker":c.speaker,"language":c.language,"category":c.category,"projects":c.projects,"on_recent_list":true,"shouldSkipIntro":c.should_skip_intro,"shouldApplyWatermark":c.should_apply_watermark,"shouldBeHd":c.should_be_hd,"is_not_discoverable":false,"is_short":false,"FILE_photo":thumbnail,"isJAThumbnail":false,"isTAThumbnail":true});
+    if let Some(series) = c.series {
+        payload["series"] = json!(series);
+    }
     if let Some(category) = c.subcategory {
         payload["subcategory"] = json!(category);
     }
@@ -297,6 +300,18 @@ pub async fn submit(
         .lecture_id
         .as_ref()
         .expect("persisted lecture id");
+    if let Some(series) = submission.snapshot.config.series {
+        let remote = adapter
+            .read_api(&format!("/admin/lectures/{}", path_id(lecture_id)))
+            .await?;
+        let actual = remote
+            .get("series_id")
+            .or_else(|| remote.get("series"))
+            .and_then(|v| v.as_i64().or_else(|| v["id"].as_i64()));
+        if actual != Some(series) {
+            return Err(Failure::permanent("Lecture created, but the requested Torah Anytime series could not be verified. /publish was not called. Review the saved lecture before retrying."));
+        }
+    }
     if let Some(when) = &submission.snapshot.publication {
         // Do not send /publish if the server silently ignored the requested native schedule.
         let remote = adapter
@@ -635,6 +650,64 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test]
+    async fn requested_series_is_sent_and_must_match_before_publish() {
+        for actual in [json!(null), json!(936), json!(937)] {
+            let (_dir, db, e, mut settings) = prepared();
+            settings.series.get_mut("main").unwrap().torah_config =
+                r#"{"speaker":256,"category":102,"series":937}"#.into();
+            let mut expected = lecture_expected();
+            expected["speaker"] = json!(256);
+            expected["series"] = json!(937);
+            let mut steps = vec![
+                login(r#"{"token":"fixture-token"}"#),
+                get("/uploads/7", json!({"upload_completed":true})),
+                post("/admin/lectures", 200, json!({"id":22}), expected),
+                get("/admin/lectures/22", json!({"series_id":actual})),
+            ];
+            if actual == 937 {
+                steps.push(post(
+                    "/uploads/7/publish",
+                    200,
+                    json!({"success":true}),
+                    publish_expected(),
+                ));
+            }
+            let (client, _, server) = fixture(steps).await;
+            let mut job = authorize(&db, &e, &settings);
+            let outcome = submit(&client, &db, &mut job, &db.get(&e.id).unwrap()).await;
+            if actual == 937 {
+                outcome.unwrap();
+            } else {
+                assert!(outcome
+                    .unwrap_err()
+                    .message
+                    .contains("/publish was not called"));
+            }
+            let saved = db.get(&e.id).unwrap();
+            assert_eq!(
+                saved
+                    .torah_submission
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .config
+                    .speaker,
+                256
+            );
+            assert_eq!(
+                saved
+                    .torah_submission
+                    .as_ref()
+                    .unwrap()
+                    .lecture_id
+                    .as_deref(),
+                Some("22")
+            );
+            assert_eq!(saved.submitted.is_some(), actual == 937);
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
     async fn ingestion_poll_wait_does_not_resend_url_fetch_or_exhaust_retries() {
         let (_dir, db, mut e, _s) = prepared();
         db.update(&e.id, |e| {
@@ -702,9 +775,7 @@ mod readiness_tests {
         let mut e = Episode::new("main", Some(1), &s.timezone).unwrap();
         assert!(!torah_preview(&e, &s).ready);
         e.title = "Title".into();
-        assert!(torah_snapshot(&e, &s)
-            .unwrap_err()
-            .contains("speaker and topic"));
+        assert!(torah_snapshot(&e, &s).unwrap_err().contains("topic"));
     }
     #[test]
     fn old_browser_episode_records_load_without_submission_field() {

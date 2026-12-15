@@ -1,9 +1,12 @@
+#[path = "backblaze_cleanup.rs"]
+mod cleanup;
 use crate::{
     auth,
     domain::*,
     jobs::{Failure, Job},
     AppState,
 };
+pub(crate) use cleanup::{rename_sources, run as cleanup_renames};
 use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -102,7 +105,7 @@ impl B2 {
     }
 }
 fn resource(data: &Value, e: &Episode, url: String) -> Outcome<Resource> {
-    Ok(Resource {
+    let mut result = Resource {
         id: data["fileId"]
             .as_str()
             .ok_or_else(|| Failure::permanent("B2 file ID missing"))?
@@ -121,7 +124,15 @@ fn resource(data: &Value, e: &Episode, url: String) -> Outcome<Resource> {
         verified: true,
         episode_id: e.id.clone(),
         ..Default::default()
-    })
+    };
+    if let Some(old) = e.remote.get("audio") {
+        if old.id == result.id {
+            result.previous = old.previous.clone();
+        } else {
+            result.previous.push(old.clone());
+        }
+    }
+    Ok(result)
 }
 async fn verify(b2: &B2, file: &Value) -> Outcome<()> {
     let id = file["fileId"]
@@ -194,9 +205,7 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
         job.initiating = false;
         state.db.save_job(job)?;
         verify(&b2, &copied).await?;
-        let mut r = resource(&copied, e, d.suggested_audio_url)?;
-        r.previous.push(current.clone());
-        return Ok(r);
+        return resource(&copied, e, d.suggested_audio_url);
     }
     let metadata = tokio::fs::metadata(&media.path).await.map_err(|_| {
         Failure::permanent("The selected audio file is unavailable. Select it again.")
@@ -255,11 +264,7 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
     job.initiating = false;
     state.db.save_job(job)?;
     verify(&b2, &data).await?;
-    let mut r = resource(&data, e, d.suggested_audio_url)?;
-    if let Some(old) = e.remote.get("audio") {
-        r.previous.push(old.clone());
-    }
-    Ok(r)
+    resource(&data, e, d.suggested_audio_url)
 }
 pub async fn test(state: &AppState, bucket: &str) -> Outcome<()> {
     B2::connect(state, bucket).await?;

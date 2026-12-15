@@ -20,6 +20,26 @@ impl Database {
             .map(|s| serde_json::from_str(&s).map_err(|_| "Settings are corrupted".to_string()))
             .unwrap_or_else(|| Ok(Settings::default()))?;
         for (id, series) in &mut settings.series {
+            if series.torah_config.trim().is_empty() {
+                series.torah_config = serde_json::to_string(&default_torah_config(id))
+                    .map_err(|_| "Cannot initialize Torah Anytime defaults")?;
+            } else if let Ok(mut config) =
+                serde_json::from_str::<serde_json::Value>(&series.torah_config)
+            {
+                if config.is_object() {
+                    if config
+                        .get("speaker")
+                        .and_then(|v| v.as_i64())
+                        .is_none_or(|id| id == 0)
+                    {
+                        config["speaker"] = serde_json::json!(256);
+                    }
+                    if id == "qa" && config.get("series").is_none() {
+                        config["series"] = serde_json::json!(937);
+                    }
+                    series.torah_config = config.to_string();
+                }
+            }
             if series.collection_id.is_empty() {
                 series.collection_id = default_collection_id(id).into();
             }
@@ -135,6 +155,27 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speaker_and_qa_series_defaults_fill_missing_settings_without_changing_other_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("defaults.sqlite")).unwrap();
+        let mut settings = Settings::default();
+        settings.series.get_mut("main").unwrap().torah_config = String::new();
+        settings.series.get_mut("qa").unwrap().torah_config =
+            r#"{"category":102,"projects":[1,9]}"#.into();
+        settings.series.get_mut("parsha").unwrap().torah_config =
+            r#"{"speaker":321,"series":12,"category":102}"#.into();
+        db.save_settings(&settings).unwrap();
+        let saved = db.settings().unwrap();
+        let main: TorahConfig = serde_json::from_str(&saved.series["main"].torah_config).unwrap();
+        let qa: TorahConfig = serde_json::from_str(&saved.series["qa"].torah_config).unwrap();
+        let parsha: TorahConfig =
+            serde_json::from_str(&saved.series["parsha"].torah_config).unwrap();
+        assert_eq!((main.speaker, main.series), (256, None));
+        assert_eq!((qa.speaker, qa.series), (256, Some(937)));
+        assert_eq!(qa.projects, vec![1, 9]);
+        assert_eq!((parsha.speaker, parsha.series), (321, Some(12)));
+    }
     #[test]
     fn local_removal_discards_pending_jobs_and_keeps_source_files_and_other_episodes() {
         let dir = tempfile::tempdir().unwrap();

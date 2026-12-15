@@ -780,7 +780,7 @@ mod tests {
         let (mut a, _) = adapter();
         a.persist(&session()).unwrap();
         let (url, server) = server(vec![ok(), Reply {
-            path: "/api/content/blogs/5bbbdc809140b782d10ee6ca/posts?limit=20&fields=addedOn,publishOn,title,id,workflowState", status:200,headers:vec![],
+            path: "/api/content/blogs/5bbbdc809140b782d10ee6ca/posts?limit=20&fields=addedOn,publishOn,body,author,title,urlId,fullUrl,likeCount,collectionId,id,coverImageUrl,recordType,contentType,commentCount,workflowState,recordTypeLabel,updatedOn", status:200,headers:vec![],
             body:r#"{"items":[{"id":"111111111111111111111111","addedOn":10,"workflowState":1},{"id":"222222222222222222222222","addedOn":20,"workflowState":1}]}"#,
         }, Reply { path:"/api/content/blogs/5bbbdc809140b782d10ee6ca/text-posts/222222222222222222222222",status:200,headers:vec![],
             body:r#"{"id":"222222222222222222222222","title":"Latest","collectionId":"5bbbdc809140b782d10ee6ca","body":{"html":"preserved footer"},"excerpt":{"html":"preserved excerpt"}}"#,

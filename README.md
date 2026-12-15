@@ -51,7 +51,7 @@ Rust adapters contain streamed B2 uploads, ownership/collision checks, server-si
 
 Torah Anytime now authenticates with the encrypted vault credentials, automatically ingests the shareable Drive video, waits for import completion, and requires **Submit to Torah Anytime** before creating a lecture and calling `/publish`. Submission snapshots, upload/lecture IDs, retry checkpoints, duplicate prevention, and post-authorization change indicators are persisted. Scheduled submissions require matching remote timestamp readback before `/publish`. After `/publish` succeeds, a separate cleanup job permanently deletes the submitted Drive video by ID without moving it to Trash. Cleanup failures can be retried without repeating the lecture submission; local videos, thumbnails, and newer replacement files are retained. No production episodes have been modified; the workflow is tested with mocked HTTP and still needs controlled live verification.
 
-Remaining work includes B2 multipart upload/copy and safe downstream cleanup, live verification of Squarespace main-show scheduling and other-series mappings, Drive filename synchronization, YouTube playlist/schedule readiness, and live verification of Torah Anytime ingestion and native scheduling. See [setup.md](setup.md) for account and series configuration.
+Remaining work includes B2 multipart upload/copy and remaining cleanup for superseded audio revisions, live verification of Squarespace main-show scheduling and other-series mappings, Drive filename synchronization, YouTube playlist/schedule readiness, and live verification of Torah Anytime ingestion and native scheduling. See [setup.md](setup.md) for account and series configuration.
 
 ## Local data and generated files
 

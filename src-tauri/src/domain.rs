@@ -73,7 +73,7 @@ impl Default for Settings {
             ),
             ("qa", "Q&A Podcast", "Q&A", "Q-A-Podcast", "", "3956213"),
         ] {
-            series.insert(id.into(),Series{name:name.into(),short:short.into(),color:match id {"main"=>"#416c55","parsha"=>"#aa8050",_=>"#6a6a97"}.into(),bucket:bucket.into(),directory:directory.into(),prefix:format!("https://media.blubrry.com/{tracking}/f000.backblazeb2.com/file/{bucket}/{directory}"),description_template:String::new(),videographer_credit:default_videographer_credit(),collection_id:default_collection_id(id).into(),template_id:String::new(),playlist_id:String::new(),drive_folder:String::new(),torah_config:String::new(),sponsorship:id=="main",enabled:vec!["backblaze".into(),"youtube".into(),"drive".into(),"squarespace".into(),"torah".into()]});
+            series.insert(id.into(),Series{name:name.into(),short:short.into(),color:match id {"main"=>"#416c55","parsha"=>"#aa8050",_=>"#6a6a97"}.into(),bucket:bucket.into(),directory:directory.into(),prefix:format!("https://media.blubrry.com/{tracking}/f000.backblazeb2.com/file/{bucket}/{directory}"),description_template:String::new(),videographer_credit:default_videographer_credit(),collection_id:default_collection_id(id).into(),template_id:String::new(),playlist_id:String::new(),drive_folder:String::new(),torah_config:serde_json::to_string(&default_torah_config(id)).expect("static Torah Anytime defaults"),sponsorship:id=="main",enabled:vec!["backblaze".into(),"youtube".into(),"drive".into(),"squarespace".into(),"torah".into()]});
         }
         Self {
             google_client_id: String::new(),
@@ -455,6 +455,8 @@ mod tests {
 pub struct TorahConfig {
     #[ts(type = "number")]
     pub speaker: i64,
+    #[ts(type = "number | null")]
+    pub series: Option<i64>,
     #[ts(type = "number")]
     pub category: i64,
     #[ts(type = "number | null")]
@@ -470,7 +472,8 @@ pub struct TorahConfig {
 impl Default for TorahConfig {
     fn default() -> Self {
         Self {
-            speaker: 0,
+            speaker: 256,
+            series: None,
             category: 0,
             subcategory: None,
             language: 1,
@@ -519,6 +522,14 @@ pub struct TorahPreview {
     pub lecture_id: Option<String>,
 }
 
+pub fn default_torah_config(series: &str) -> TorahConfig {
+    let mut config = TorahConfig::default();
+    if series == "qa" {
+        config.series = Some(937);
+        config.category = 102;
+    }
+    config
+}
 pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> {
     let mut config: TorahConfig = serde_json::from_str(&s.series[&e.series].torah_config)
         .map_err(|_| "Configure Torah Anytime speaker and topic defaults in Settings.")?;
@@ -539,7 +550,8 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
         return Err("Enter an episode title.".into());
     }
     let config = effective_torah_config(e, s)?;
-    if config.speaker <= 0
+    if config.series.is_some_and(|id| id <= 0)
+        || config.speaker <= 0
         || config.category <= 0
         || config.language <= 0
         || config.projects.is_empty()

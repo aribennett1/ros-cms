@@ -9,27 +9,44 @@ use crate::{
 type Outcome<T> = std::result::Result<T, Failure>;
 impl Squarespace {
     async fn draft_read(&self, path: &str, session: &mut Session) -> Outcome<Value> {
-        let response = self.get(path, session).await?;
+        let route = path.split('?').next().unwrap_or(path);
+        let response = self.get(path, session).await.map_err(Failure::transient)?;
         apply_cookies(session, &response);
         self.persist(session)?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            || response.status() == reqwest::StatusCode::FORBIDDEN
+        let status = response.status();
+        let login_redirect = response.url().path().contains("/login");
+        let value = response.json::<Value>().await;
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || status == reqwest::StatusCode::FORBIDDEN
+            || login_redirect
+            || value.as_ref().is_ok_and(authentication_rejected)
         {
-            return Err(Failure::authentication(
-                "Squarespace needs a fresh connection. Verify it and retry the saved operation.",
-            ));
+            return Err(Failure::authentication(format!(
+                "Squarespace GET {route} requires authentication (HTTP {}). Verify the connection and retry this saved operation.", status.as_u16()
+            )));
         }
-        if !response.status().is_success() {
-            return Err(Failure::permanent("Squarespace rejected a draft read. Test the connection and inspect the saved draft before retrying."));
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(Failure::transient(format!(
+                "Squarespace GET {route} temporarily failed (HTTP {}). The read can be retried without creating another post.", status.as_u16()
+            )));
         }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| Failure::permanent("Squarespace returned an unexpected draft response"))?;
+        if !status.is_success() {
+            let hint = if status == reqwest::StatusCode::NOT_FOUND {
+                "Check the configured collection/template and whether the saved duplicate still exists."
+            } else {
+                "Check the collection/template settings and report this status and endpoint if it persists."
+            };
+            return Err(Failure::permanent(format!(
+                "Squarespace GET {route} failed (HTTP {}). {hint} Existing duplicate checkpoints are retained.", status.as_u16()
+            )));
+        }
+        let value = value.map_err(|_| Failure::permanent(format!(
+            "Squarespace GET {route} returned HTTP {} without the expected JSON. Verify the connection before retrying.", status.as_u16()
+        )))?;
         if provider_rejected(&value) {
-            return Err(Failure::permanent(
-                "Squarespace rejected the draft request. Reconnect and retry.",
-            ));
+            return Err(Failure::permanent(format!(
+                "Squarespace GET {route} rejected the request (HTTP {}). Existing duplicate checkpoints are retained.", status.as_u16()
+            )));
         }
         Ok(value)
     }
@@ -95,7 +112,9 @@ impl Squarespace {
         session: &mut Session,
     ) -> Outcome<Value> {
         let id = if configured.is_empty() {
-            let list=self.draft_read(&format!("/api/content/blogs/{collection}/posts?limit=20&fields=addedOn,publishOn,title,id,workflowState"),session).await?;
+            let list = self
+                .draft_read(&source_list_path(collection), session)
+                .await?;
             let items = list
                 .as_array()
                 .or_else(|| list["items"].as_array())
@@ -403,6 +422,13 @@ impl Squarespace {
         Ok(())
     }
 }
+// Match the successful browser recording, including its complete list projection.
+fn source_list_path(collection: &str) -> String {
+    format!("/api/content/blogs/{collection}/posts?limit=20&fields=addedOn,publishOn,body,author,title,urlId,fullUrl,likeCount,collectionId,id,coverImageUrl,recordType,contentType,commentCount,workflowState,recordTypeLabel,updatedOn")
+}
+fn authentication_rejected(value: &Value) -> bool {
+    value["crumbFail"] == true || value["loginRequired"] == true || value["loginRequired"] == "true"
+}
 fn editable_destination(post: &Value) -> bool {
     post["workflowState"] == 4
         || (post["workflowState"] == 2
@@ -701,6 +727,74 @@ mod tests {
             requests
         });
         (api, handle)
+    }
+    #[tokio::test]
+    async fn source_discovery_uses_recorded_projection_and_reads_only_latest_published_post() {
+        let (_dir, _db, _e, _settings, _job, mut adapter) = setup();
+        let mut source = fixture(false);
+        source["id"] = json!(SOURCE);
+        source["body"]["layout"]["contentItemId"] = json!(SOURCE);
+        source["workflowState"] = json!(1);
+        let path = source_list_path(COLLECTION);
+        assert!(path.ends_with("workflowState,recordTypeLabel,updatedOn"));
+        let (api, server) = server(vec![
+            step(
+                "GET",
+                &path,
+                json!({"items":[
+                    {"id":DUPLICATE,"workflowState":4,"publishOn":9999},
+                    {"id":SOURCE,"workflowState":1,"publishOn":1000}
+                ]}),
+            ),
+            step(
+                "GET",
+                &format!("/api/content/blogs/{COLLECTION}/text-posts/{SOURCE}"),
+                source,
+            ),
+        ])
+        .await;
+        adapter.api = api;
+        let mut session = adapter.saved().unwrap();
+        let found = adapter
+            .source_post(COLLECTION, "", &mut session)
+            .await
+            .unwrap();
+        assert_eq!(found["id"], SOURCE);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|(header, _)| header == "GET"));
+    }
+    #[tokio::test]
+    async fn read_failures_report_status_and_route_without_secrets_and_classify_retries() {
+        for (status, body, authentication, retryable) in [
+            (400, json!({"error":"secret-provider-body"}), false, false),
+            (404, json!({}), false, false),
+            (429, json!({}), false, true),
+            (503, json!({}), false, true),
+            (401, json!({}), true, false),
+            (403, json!({}), true, false),
+            (200, json!({"loginRequired":"true"}), true, false),
+            (200, json!({"crumbFail":true}), true, false),
+        ] {
+            let (_dir, _db, _e, _settings, _job, mut adapter) = setup();
+            let path = "/api/content/missing?crumb=secret-query";
+            let mut reply = step("GET", path, body);
+            reply.status = status;
+            let (api, server) = server(vec![reply]).await;
+            adapter.api = api;
+            let error = adapter
+                .draft_read(path, &mut adapter.saved().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(error.authentication, authentication);
+            assert_eq!(error.retryable, retryable);
+            assert!(error.message.contains(&format!("HTTP {status}")));
+            assert!(error.message.contains("/api/content/missing"));
+            assert!(!error.message.contains("secret-query"));
+            assert!(!error.message.contains("secret-provider-body"));
+            assert!(!error.message.contains("fixture-crumb"));
+            server.await.unwrap();
+        }
     }
     #[tokio::test]
     async fn duplicates_once_replaces_image_and_verifies_saved_draft() {

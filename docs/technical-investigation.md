@@ -22,7 +22,7 @@ Inspected `/Users/ericbennett/Downloads/Upload Media.html` and its saved asset f
 | Date to post       | `input[name="schedule_publish"]` | `datetime-local`, `YYYY-MM-DDTHH:mm` |
 | Description        | `textarea[name="desc"]`          | Multiline plain text                 |
 
-The saved JavaScript assets contain no matching scheduling or lecture-payload implementation. The form proves the names and local input format, but not the final authenticated request, API timezone interpretation, or actual native scheduling behavior. Recorded time must stay independent of publication time. The episode model contains separate recorded date/time fields, and the preview consumes the canonical description and publication instant.
+The saved JavaScript assets contain no matching scheduling or lecture-payload implementation. The form proves the names and local input format, but not the final authenticated request, API timezone interpretation, or actual native scheduling behavior. Per the user’s current workflow, recording date/time follows publication date/time; the separate recorded-date UI fields were removed. The preview consumes the canonical description and publication instant.
 
 No Playwright runtime has been added. Use direct backend HTTP where possible; authenticated request capture may establish the remaining payload details. Automatic Drive-video ingestion and explicitly authorized final submission are now implemented, with persisted IDs and snapshots. Native scheduling is gated on matching remote timestamp readback before `/publish`; live verification of those semantics remains pending. Never automatically resubmit after editing metadata.
 

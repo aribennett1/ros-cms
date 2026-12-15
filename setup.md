@@ -59,7 +59,7 @@ Backblaze's native API uses an application key rather than Google OAuth. The cur
 1. Sign in to the [Backblaze console](https://secure.backblaze.com/).
 2. Go to **B2 Cloud Storage → Application Keys → Add a New Application Key**.
 3. Give the key a recognizable name, such as `orlofsky-publisher`. Create a normal application key; do not paste your master key into the app.
-4. Grant the access needed to list buckets and files, read files, and write/copy files. In the console, the Read and Write option supplies the main file access; ensure bucket-name listing is permitted where offered. Current operations use `listBuckets`, `listFiles`, `readFiles`, and `writeFiles`. Automatic deletion is not enabled in this build.
+4. Grant the access needed to list buckets and files, read files, write/copy files, and delete the original file version after a rename. In the console, the Read and Write option supplies the main file access; ensure bucket-name listing is permitted where offered. Current operations use `listBuckets`, `listFiles`, `readFiles`, `writeFiles`, and `deleteFiles`. Rename cleanup requires `deleteFiles`.
 5. Copy the **keyID** and **applicationKey** immediately; the secret is only shown at creation.
 6. In Settings → **Backblaze B2**, save **Application key ID** and **Application key** separately with **Save credential**.
 7. Click **Test authorization**. The current test checks authorization and access to the main show's configured bucket, not every series.
@@ -142,7 +142,7 @@ The saved Upload Media page confirms `desc`, `date_recorded`, and `schedule_publ
 
 The job system starts eligible uploads automatically after media selection. Configure accounts and controlled test destinations first; there is no general Publish button protecting you from an upload. Test connection buttons verify account access, not the complete publishing workflow. The code has mocked-HTTP workflow tests, but has not yet been verified against live test resources end to end.
 
-For the first integration verification, use uniquely named B2 test objects, private YouTube test videos, and disposable Drive staging files. Leave existing production episodes alone. The app retains old audio versions and does not automatically delete existing YouTube videos. It permanently deletes only the app-managed Drive video used in a confirmed Torah Anytime submission; other Drive files and the thumbnail are retained.
+For the first integration verification, use uniquely named B2 test objects, private YouTube test videos, and disposable Drive staging files. Leave existing production episodes alone. The app retains different audio revisions and does not automatically delete existing YouTube videos. After a filename rename, it deletes the recorded original B2 file version once the renamed copy and local reference are verified. It permanently deletes only the app-managed Drive video used in a confirmed Torah Anytime submission; other Drive files and the thumbnail are retained.
 
 ## Replacing or removing saved credentials
 
@@ -151,3 +151,7 @@ Use **Save credential** with a new value to replace a saved credential and **For
 Workspace export includes episode metadata and non-secret configuration, but not encrypted-vault credentials or job upload session URLs. A different Mac needs its own authentication setup.
 
 New episodes default to 09:00 publication time. The recording date/time sent to Torah Anytime uses the publication date/time and timezone; separate recorded-date inputs are not shown. Existing authorized submission snapshots remain frozen.
+
+Rabbi Orlofsky’s default Torah Anytime speaker ID is **256** for all three local series. Q&A defaults to **Q&A Series (937)**; main-show and Parsha defaults have no Torah Anytime series. The series selector supports No series or Q&A Series. These IDs are distinct from topic/subtopic and project IDs. Existing explicit settings are preserved; missing speaker and Q&A series settings receive these defaults. A selected series is included in the immutable submission snapshot and must match the lecture readback before `/publish`. The user supplied these IDs; [the public series endpoint](https://api.torahanytime.com/series/937) confirms its speaker and category.
+
+Backblaze filename renames use server-side copy, persist and verify the new reference, then queue **Backblaze original file cleanup**. Cleanup checks both exact file IDs, filenames, bucket, episode/media ownership metadata, byte counts, and matching SHA-1 checksums before calling [`b2_delete_file_version`](https://www.backblaze.com/apidocs/b2-delete-file-version) for the original ID/name. Removal is read back before recording success. It only targets known same-audio rename sources; different audio revisions and local files remain. A cleanup retry reconciles an already-missing original without copying or uploading again. The application key needs `deleteFiles` as well as read/write access; retention and legal holds are not bypassed.

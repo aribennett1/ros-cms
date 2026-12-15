@@ -18,6 +18,7 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
             e, s,
         )),
         "audio" => e.media.get("audio").map(|m| m.identity.clone()),
+        "audioCleanup" => e.remote.get("audio").map(|r| r.id.clone()),
         "audioRename" => e
             .remote
             .get("audio")
@@ -50,6 +51,9 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
         ops.push("driveVideoCleanup");
     }
     let enabled = &s.series[&e.series].enabled;
+    if enabled.iter().any(|p| p == "backblaze") && !backblaze::rename_sources(e).is_empty() {
+        ops.push("audioCleanup");
+    }
     for (op, kind, platform) in [
         ("audio", "audio", "backblaze"),
         ("youtube", "video", "youtube"),
@@ -179,6 +183,9 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         }
         op.message = if job.operation == "squarespace" && job.state == "Completed" {
             "Scheduled state, publication time, and content verified on Squarespace.".into()
+        } else if job.operation == "audioCleanup" && job.state == "Completed" {
+            "Original Backblaze file versions were deleted after verifying the renamed audio copy."
+                .into()
         } else if job.operation == "driveVideoCleanup" && job.state == "Completed" {
             "The submitted Drive video was permanently deleted without moving it to Trash.".into()
         } else {
@@ -250,6 +257,7 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
                 Ok(())
             })?;
         }
+        "audioCleanup" => backblaze::cleanup_renames(&state, job, &e).await?,
         "driveVideoCleanup" => google::cleanup_after_torah(&state, job, &e).await?,
         "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
         "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
