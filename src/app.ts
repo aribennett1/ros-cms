@@ -1,0 +1,622 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { EpisodeView } from "./types/EpisodeView";
+import type { Settings as RawSettings } from "./types/Settings";
+import type { Series } from "./types/Series";
+import type { Operation } from "./types/Operation";
+type Settings = Omit<RawSettings, "series"> & {
+  series: Record<string, Series>;
+};
+const OP_NAMES: Record<string, string> = {
+  audio: "Backblaze audio",
+  audioRename: "Audio filename",
+  youtube: "YouTube video",
+  youtubeMetadata: "YouTube details & schedule",
+  youtubeThumbnail: "YouTube thumbnail",
+  driveVideo: "Drive video",
+  driveThumbnail: "Drive thumbnail",
+  squarespace: "Squarespace draft",
+  torah: "Torah Anytime",
+};
+const derived = (episode: EpisodeView, _settings: Settings) => episode.computed;
+const torahFormPreview = (episode: EpisodeView, _settings: Settings) => ({
+  title: episode.computed.title,
+  desc: episode.computed.description,
+  publicationInstant: episode.publishAt,
+});
+const submissionChanges = (
+  _episode: EpisodeView,
+  _settings: Settings,
+): string[] => [];
+const root = document.querySelector<HTMLDivElement>("#app")!;
+const state: {
+  episodes: EpisodeView[];
+  settings: Settings;
+  screen: string;
+  active: string | null;
+  filter: string;
+  query: string;
+  modal: boolean;
+  saved: boolean;
+} = {
+  episodes: [],
+  settings: null as unknown as Settings,
+  screen: "episodes",
+  active: null,
+  filter: "all",
+  query: "",
+  modal: false,
+  saved: true,
+};
+let SERIES: Settings["series"];
+const thumbnailUrls = new Map<string, string>();
+let noticeTimer: ReturnType<typeof setTimeout>;
+const esc = (value: unknown) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ] || c,
+  );
+const icons: Record<string, string> = {
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  settings:
+    '<path d="m12 3 2 3 4 .5.5 4L21 12l-2.5 2-.5 4-4 .5L12 21l-2-2.5-4-.5-.5-4L3 12l2.5-1.5.5-4L10 6z"/><circle cx="12" cy="12" r="3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  arrow: '<path d="m9 5 7 7-7 7"/>',
+  back: '<path d="m14 5-7 7 7 7"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  upload: '<path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.1"/>',
+  audio:
+    '<path d="M9 18V5l11-2v13M9 8l11-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="17" cy="16" rx="3" ry="3"/>',
+  video:
+    '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
+  image:
+    '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="1"/><path d="m3 17 6-6 4 4 3-3 5 5"/>',
+  alert: '<path d="m12 3 10 18H2zM12 9v5m0 3v.1"/>',
+  leaf: '<path d="M20 3C5 2 2 10 7 16s15 2 13-13ZM5 21 16 9"/>',
+};
+const icon = (name) =>
+  `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name] || icons.info}</svg>`;
+function notify(message) {
+  document.querySelector("#notice")!.textContent = message;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(
+    () => (document.querySelector("#notice")!.textContent = ""),
+    6000,
+  );
+}
+function fatal(error) {
+  notify(
+    error.safeMessage ||
+      error.message ||
+      "The operation could not be completed.",
+  );
+}
+function selected() {
+  return state.episodes.find((e) => e.id === state.active);
+}
+function badge(status) {
+  const type = /Failed|Review|Authentication|attention/.test(status)
+    ? "error"
+    : /Uploading|Synchronizing/.test(status)
+      ? "blue"
+      : /Waiting|pending|Draft|Preparation/.test(status)
+        ? "warning"
+        : "";
+  return `<span class="pill ${type}"><span class="dot"></span>${esc(status)}</span>`;
+}
+function episodeStatus(e: EpisodeView) {
+  const ops = Object.values(e.operations).filter((op): op is Operation => !!op);
+  if (
+    ops.some((o) =>
+      ["Failed", "Authentication required", "Review required"].includes(
+        o.status,
+      ),
+    )
+  )
+    return "Needs attention";
+  if (ops.some((o) => ["Uploading", "Synchronizing"].includes(o.status)))
+    return "In progress";
+  if (
+    e.operations.youtubeSchedule?.status === "Scheduled" &&
+    e.operations.squarespaceSchedule?.status === "Scheduled"
+  )
+    return "Scheduled";
+  return "Preparation";
+}
+function formatDate(e: EpisodeView) {
+  if (!e.date) return '<span class="meta">Not scheduled</span>';
+  try {
+    const instant = e.publishAt;
+    if (!instant) throw new Error("Check publication time");
+    return `${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: e.timezone }).format(new Date(instant))}<div class="meta">${esc(e.time)} · ${esc(e.timezone === "America/New_York" ? "Eastern Time" : e.timezone)}</div>`;
+  } catch {
+    return '<span class="danger-text">Check publication time</span>';
+  }
+}
+function shell(content) {
+  return `<div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">O</div><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
+    SERIES,
+  )
+    .map(
+      ([id, s]) =>
+        `<button class="series-nav" data-action="filter" data-id="${id}"><span class="dot" style="--dot:${s.color}"></span>${esc(s.short)}</button>`,
+    )
+    .join(
+      "",
+    )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${content}</div></main></div>${state.modal ? modal() : ""}`;
+}
+function dashboard() {
+  const counts = {
+    all: state.episodes.length,
+    scheduled: state.episodes.filter((e) => episodeStatus(e) === "Scheduled")
+      .length,
+    progress: state.episodes.filter((e) => episodeStatus(e) === "In progress")
+      .length,
+    attention: state.episodes.filter(
+      (e) => episodeStatus(e) === "Needs attention",
+    ).length,
+  };
+  const filtered = state.episodes
+    .filter(
+      (e) =>
+        (state.filter === "all" ||
+          state.filter === e.series ||
+          (state.filter === "attention" &&
+            episodeStatus(e) === "Needs attention") ||
+          (state.filter === "scheduled" && episodeStatus(e) === "Scheduled")) &&
+        `${e.title} ${e.number} ${SERIES[e.series].name}`
+          .toLowerCase()
+          .includes(state.query.toLowerCase()),
+    )
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return `<div class="eyebrow">Your publishing workspace</div><div class="heading"><div><h1>Episodes</h1><p class="subtitle">One place to prepare, synchronize, and schedule your episodes.</p></div><button class="primary" data-action="new">${icon("plus")} New episode</button></div><div class="stats">${[
+    ["Total episodes", counts.all, "Across your three series", "grid"],
+    [
+      "Scheduled",
+      counts.scheduled,
+      "Confirmed by all required platforms",
+      "clock",
+    ],
+    ["In progress", counts.progress, "Uploads and synchronization", "upload"],
+    [
+      "Needs attention",
+      counts.attention,
+      "Operations requiring your review",
+      "alert",
+    ],
+  ]
+    .map(
+      ([label, n, note, i]) =>
+        `<div class="stat"><div class="stat-top">${label}<span class="stat-icon">${icon(i)}</span></div><div class="stat-number">${n}</div><div class="stat-note">${note}</div></div>`,
+    )
+    .join(
+      "",
+    )}</div><div class="banner">${icon("info")}<div><strong>Your desktop workspace is ready.</strong> Connect your accounts in Settings. Uploads and synchronization run as persistent Rust background jobs. <a data-action="investigation" href="#">View investigation ↗</a></div></div><section class="panel"><div class="toolbar"><div class="tabs" role="group" aria-label="Filter episodes">${[
+    ["all", "All episodes"],
+    ["main", "Main podcast"],
+    ["parsha", "Parsha in Five"],
+    ["qa", "Q&A"],
+    ["attention", "Needs attention"],
+  ]
+    .map(
+      ([id, label]) =>
+        `<button class="tab ${state.filter === id ? "active" : ""}" data-action="filter" data-id="${id}">${label}</button>`,
+    )
+    .join(
+      "",
+    )}</div><label class="search">${icon("search")}<input id="episode-search" type="search" aria-label="Search episodes" placeholder="Search episodes…" value="${esc(state.query)}"></label></div><div id="episode-results">${episodeRows(filtered)}</div><div class="table-footer"><span>${filtered.length} episode${filtered.length === 1 ? "" : "s"}</span><span>Changes save automatically</span></div></section><div class="footnote">${icon("leaf")} Less repetition. More time for the message.</div>`;
+}
+function episodeRows(episodes) {
+  if (!episodes.length)
+    return `<div class="empty"><div class="empty-icon">${icon("audio")}</div><h2>${state.episodes.length ? "No matching episodes" : "Every episode starts here"}</h2><p>${state.episodes.length ? "Try another series or search term." : "Start with an idea. Add your title, schedule, and media whenever they’re ready."}</p>${state.episodes.length ? "" : '<button class="primary" data-action="new">+ Create your first episode</button>'}</div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>EPISODE</th><th>SERIES</th><th>PUBLICATION</th><th>SYNC STATUS</th><th>TORAH ANYTIME</th><th><span class="sr-only">Open</span></th></tr></thead><tbody>${episodes.map((e) => `<tr><td><div class="episode-cell"><div class="thumb">${thumbnailUrls.has(e.id) ? `<img alt="" src="${esc(thumbnailUrls.get(e.id))}">` : icon(e.series === "qa" ? "video" : "audio")}</div><div><button class="episode-link" data-action="open" data-id="${esc(e.id)}">${esc(e.title || "Untitled episode")}</button><div class="meta">${e.series === "main" ? `Episode ${esc(e.number)} · ` : ""}Edited ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(e.updatedAt))}</div></div></div></td><td><span class="series-pill" style="--dot:${SERIES[e.series].color}">${esc(SERIES[e.series].short)}</span></td><td>${formatDate(e)}</td><td>${badge(episodeStatus(e))}</td><td>${badge(e.submitted ? "Submitted" : "Not submitted")}</td><td><button aria-label="Open ${esc(e.title || "untitled episode")}" data-action="open" data-id="${esc(e.id)}" style="border:0;padding:5px">${icon("arrow")}</button></td></tr>`).join("")}</tbody></table></div>`;
+}
+function input(label, name, value, type = "text", extra = "") {
+  return `<label class="field ${extra}"><span>${label}</span><input data-field="${name}" type="${type}" value="${esc(value)}" ${type === "number" ? 'min="1" step="1"' : ""}></label>`;
+}
+function editor() {
+  const e = selected();
+  if (!e) {
+    state.screen = "episodes";
+    return dashboard();
+  }
+  const d = derived(e, state.settings);
+  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}${input("Date recorded (optional)", "recordedDate", e.recordedDate || "", "date")}${input("Time recorded (optional)", "recordedTime", e.recordedTime || "", "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Prepended to the generated description. An explicit description override takes priority.</small></label></section>` : ""}<section class="card"><h2>Description & URL</h2><label class="field"><span>Description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="submission-preview">${torahPreview(e)}</div><button class="primary" disabled title="Native scheduling timezone semantics and the final API payload require verification">Submit to Torah Anytime</button><p>Submission is unavailable until native scheduling timezone semantics and the supplied API flow are verified.</p></section></div></div>`;
+}
+function schedulePreview(e) {
+  try {
+    if (e.computed.scheduleError) throw new Error(e.computed.scheduleError);
+    const iso = e.publishAt;
+    return iso
+      ? `Publication instant: ${esc(iso)} · Native platform confirmation pending`
+      : "Choose a publication date.";
+  } catch (error) {
+    return `<span class="danger-text">${esc(error instanceof Error ? error.message : String(error))}</span>`;
+  }
+}
+function uploadControl(
+  e: EpisodeView,
+  kind: string,
+  title: string,
+  help: string,
+  _accept: string,
+) {
+  const media = e.media[kind];
+  return `<div class="upload"><span class="upload-icon">${icon(kind === "thumbnail" ? "image" : kind)}</span><div class="upload-text"><strong>${title}</strong><small>${media ? `${esc(media.name)} · ${Number(media.size).toLocaleString()} bytes` : help}</small></div><button class="file-button" data-action="select-media" data-id="${kind}">${media ? "Select / replace" : "Choose file"}</button></div>`;
+}
+function operations(e) {
+  const keys = [
+    ...Object.keys(OP_NAMES),
+    ...Object.keys(e.operations).filter((k) => !OP_NAMES[k]),
+  ];
+  return keys
+    .map((key) => {
+      const op = e.operations[key] || { status: "Not started" };
+      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">Retry operation</button>` : ""}${op.status === "Review required" ? "<p>Inspect the destination before any restart. Automatic retry is paused.</p>" : ""}</div>`;
+    })
+    .join("");
+}
+function remoteLinks(e) {
+  const d = derived(e, state.settings);
+  const links = [
+    ["Tracked audio", d.audioUrl],
+    ["YouTube", d.youtubeUrl],
+    ["Drive video", e.remote.driveVideo?.url],
+    ["Drive thumbnail", e.remote.driveThumbnail?.url],
+  ];
+  return (
+    links
+      .map(([name, url]) => `<div class="meta">${name}</div>${safeLink(url)}`)
+      .join("") +
+    `<div class="meta">Audio size</div><span class="url">${e.media.audio ? e.media.audio.size.toLocaleString() + " bytes" : "No audio selected"}</span><div class="meta">Desired audio filename</div><span class="url">${esc(d.filename)}</span><div class="meta">Preview only · not yet uploaded</div><span class="url">${esc(d.suggestedAudioUrl)}</span>`
+  );
+}
+function safeLink(url) {
+  if (!url) return '<span class="url">Not available yet</span>';
+  try {
+    if (new URL(url).protocol !== "https:")
+      return '<span class="url">Invalid resource URL</span>';
+  } catch {
+    return '<span class="url">Invalid resource URL</span>';
+  }
+  return `<a class="url" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)} ↗</a>`;
+}
+function torahPreview(e) {
+  let payload;
+  try {
+    payload = torahFormPreview(e, state.settings);
+  } catch (error) {
+    return `<p class="danger-text">${esc(error instanceof Error ? error.message : String(error))}</p>`;
+  }
+  let changes: string[] = [];
+  try {
+    changes = submissionChanges(e, state.settings);
+  } catch {}
+  return `<div class="preview">${esc(payload.title)}\n${esc(payload.desc)}\n\n${payload.publicationInstant ? esc(payload.publicationInstant) : "Publication time not set"}</div><p>Drive video: ${e.remote.driveVideo?.shared ? "Sharing verified" : "Not ready"}<br>Drive thumbnail: ${e.remote.driveThumbnail?.shared ? "Sharing verified" : "Not ready"}</p>${changes.length ? `<p class="danger-text">Changes after submission: ${esc(changes.join(", "))}</p>` : ""}`;
+}
+function settingsScreen() {
+  const settings = state.settings;
+  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. macOS Keychain stores credentials.</p></div></div><div class="settings-grid"><section class="card"><h2>Google accounts</h2><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in Keychain.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card"><h2>Squarespace 7.0</h2>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>Rust removes the browser origin restriction. Existing collection templates, field mappings, and unpublished write payloads still need authenticated verification.</p><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Email", "torah-email")}${credentialInput("Password", "torah-password")}<p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded is independent. Submission stays manual; API timezone semantics still need verification.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
+    SERIES,
+  )
+    .map(
+      ([id, c]) =>
+        `<section class="card"><h2>${esc(c.name)}</h2><div class="fields">${settingInput("Backblaze bucket", id, "bucket", c.bucket)}${settingInput("Destination directory", id, "directory", c.directory)}${settingInput("Tracked URL prefix", id, "prefix", c.prefix, "full")}${settingInput("Squarespace collection ID", id, "collectionId", c.collectionId)}${settingInput("Squarespace template ID", id, "templateId", c.templateId)}${settingInput("YouTube playlist ID", id, "playlistId", c.playlistId)}${settingInput("Drive folder ID (series override)", id, "driveFolder", c.driveFolder)}<label class="field full"><span>Description template</span><textarea data-series="${id}" data-config="descriptionTemplate">${esc(c.descriptionTemplate)}</textarea><small>Placeholders: {title}, {number}, {parsha}, {year}.</small></label><label class="field full"><span>Torah Anytime configuration (JSON)</span><textarea data-series="${id}" data-config="torahConfig">${esc(c.torahConfig)}</textarea></label></div></section>`,
+    )
+    .join(
+      "",
+    )}<section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
+}
+function credentialInput(label: string, name: string) {
+  return `<form class="credential-form" data-credential="${name}"><label class="field"><span>${label}</span><input type="password" name="credential" autocomplete="off" placeholder="Enter to replace the Keychain value" required></label><div class="button-row"><button type="submit">Save to Keychain</button><button type="button" data-action="forget-credential" data-id="${name}">Forget</button></div><p class="credential-status" data-slot="${name}">Checking Keychain…</p></form>`;
+}
+function settingInput(label, id, key, value, extra = "") {
+  return `<label class="field ${extra}"><span>${label}</span><input data-series="${id}" data-config="${key}" value="${esc(value)}"></label>`;
+}
+function modal() {
+  return `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><h2 id="modal-title">Create an episode</h2><p class="subtitle">Choose a series. You can add details and media later.</p>${Object.entries(
+    SERIES,
+  )
+    .map(
+      ([id, s]) =>
+        `<button class="series-choice" data-action="create" data-id="${id}"><span class="dot" style="--dot:${s.color}"></span><span>${esc(s.name)}<small>${id === "main" ? "Numbered episodes · with sponsorship" : id === "parsha" ? "A parsha, a year, and five minutes" : "A question worth exploring"}</small></span>${icon("arrow")}</button>`,
+    )
+    .join(
+      "",
+    )}<button class="modal-close" data-action="close-modal">Cancel</button></section></div>`;
+}
+function render() {
+  root.innerHTML = shell(
+    state.screen === "editor"
+      ? editor()
+      : state.screen === "settings"
+        ? settingsScreen()
+        : dashboard(),
+  );
+  if (state.modal)
+    root.querySelector<HTMLButtonElement>(".series-choice")?.focus();
+}
+
+async function refresh(preserveInputs = false) {
+  state.episodes = await invoke<EpisodeView[]>("list_episodes");
+  if (!preserveInputs) {
+    render();
+    return;
+  }
+  const e = selected();
+  if (state.screen !== "editor" || !e) return;
+  document.querySelector("#operations")!.innerHTML = operations(e);
+  document.querySelector("#editor-status")!.innerHTML = badge(episodeStatus(e));
+  document.querySelector("#remote-links")!.innerHTML = remoteLinks(e);
+  document.querySelector("#submission-preview")!.innerHTML = torahPreview(e);
+}
+let pendingSaves = Promise.resolve();
+function edit(field: string, value: string | null) {
+  const id = state.active;
+  if (!id) return;
+  let typed: unknown = value;
+  if (["number", "year"].includes(field))
+    typed = value === "" ? null : Number(value);
+  state.saved = false;
+  document.querySelector("#save-indicator")!.textContent = "Saving…";
+  pendingSaves = pendingSaves
+    .then(async () => {
+      const saved = await invoke<EpisodeView>("update_episode", {
+        id,
+        patch: { [field]: typed },
+      });
+      const index = state.episodes.findIndex((e) => e.id === id);
+      state.episodes[index] = saved;
+      if (state.active !== id || state.screen !== "editor") return;
+      document.querySelector("#editor-heading")!.textContent =
+        saved.title || "Untitled episode";
+      document.querySelector("#description-preview")!.textContent =
+        saved.computed.description || "Add a description template in Settings.";
+      if (field !== "descriptionOverride")
+        (
+          document.querySelector("#description-field") as HTMLTextAreaElement
+        ).value = saved.computed.description;
+      if (field !== "slugOverride")
+        (document.querySelector("#slug-field") as HTMLInputElement).value =
+          saved.computed.slug;
+      document.querySelector("#schedule-preview")!.innerHTML =
+        schedulePreview(saved);
+      document.querySelector("#remote-links")!.innerHTML = remoteLinks(saved);
+      document.querySelector("#submission-preview")!.innerHTML =
+        torahPreview(saved);
+      state.saved = true;
+      document.querySelector("#save-indicator")!.textContent =
+        "Saved to SQLite";
+    })
+    .catch((error) => {
+      state.saved = false;
+      notify(String(error));
+      document.querySelector("#save-indicator")!.textContent = "Save failed";
+    });
+}
+root.addEventListener("click", async (event) => {
+  const target = event.target as HTMLElement;
+  const anchor = target.closest("a");
+  if (anchor) {
+    event.preventDefault();
+    if (anchor.getAttribute("href")?.startsWith("https://"))
+      invoke("open_link", { url: anchor.href }).catch((error) =>
+        notify(String(error)),
+      );
+  }
+  const button = target.closest<HTMLElement>("[data-action]");
+  if (!button) return;
+  event.preventDefault();
+  const { action, id } = button.dataset;
+  try {
+    if (action === "new") {
+      state.modal = true;
+      render();
+    } else if (action === "close-modal") {
+      state.modal = false;
+      render();
+    } else if (action === "create") {
+      await pendingSaves;
+      const e = await invoke<EpisodeView>("create_episode", { series: id });
+      state.episodes.unshift(e);
+      state.active = e.id;
+      state.screen = "editor";
+      state.modal = false;
+      render();
+    } else if (action === "open") {
+      await pendingSaves;
+      state.active = id!;
+      state.screen = "editor";
+      render();
+    } else if (action === "episodes" || action === "settings") {
+      await pendingSaves;
+      state.screen = action;
+      state.filter = "all";
+      state.query = "";
+      if (action === "settings") {
+        state.settings = await invoke<Settings>("get_settings");
+        SERIES = state.settings.series;
+      }
+      render();
+      if (action === "settings") await updateCredentialStatus();
+    } else if (action === "filter") {
+      state.screen = "episodes";
+      state.filter = id!;
+      render();
+    } else if (action === "select-media") {
+      await pendingSaves;
+      const e = await invoke<EpisodeView | null>("select_media", {
+        id: state.active,
+        kind: id,
+      });
+      if (e) {
+        state.episodes[state.episodes.findIndex((x) => x.id === e.id)] = e;
+        render();
+        notify("File selected. Background uploads are queued.");
+      }
+    } else if (action === "retry") {
+      await invoke("retry_operation", { id: state.active, operation: id });
+      notify("Operation queued for retry.");
+    } else if (action === "reset-description") {
+      edit("descriptionOverride", null);
+      await pendingSaves;
+      render();
+    } else if (action === "reset-slug") {
+      edit("slugOverride", null);
+      await pendingSaves;
+      render();
+    } else if (action === "connect" || action === "test") {
+      button.setAttribute("disabled", "");
+      notify(
+        action === "connect"
+          ? "Complete authorization in your system browser."
+          : "Testing connection…",
+      );
+      const message = await invoke<string>(
+        action === "connect" ? "connect_google" : "test_connection",
+        action === "connect" ? { account: id } : { platform: id },
+      );
+      notify(message);
+      state.settings = await invoke<Settings>("get_settings");
+      SERIES = state.settings.series;
+      render();
+      await updateCredentialStatus();
+    } else if (action === "forget-credential") {
+      await invoke("save_credential", { name: id, value: "" });
+      await updateCredentialStatus();
+      notify("Credential removed from Keychain.");
+    } else if (action === "link") await invoke("open_link", { url: id });
+    else if (action === "export") {
+      await pendingSaves;
+      await invoke("export_workspace");
+      notify("Workspace export finished.");
+    } else if (action === "investigation")
+      notify(
+        "See docs/technical-investigation.md in the project for implementation status and verification requirements.",
+      );
+  } catch (error) {
+    notify(String(error));
+  } finally {
+    button.removeAttribute("disabled");
+  }
+});
+root.addEventListener("submit", async (event) => {
+  const form = (event.target as HTMLElement).closest<HTMLFormElement>(
+    ".credential-form",
+  );
+  if (!form) return;
+  event.preventDefault();
+  const input = form.elements.namedItem("credential") as HTMLInputElement;
+  try {
+    await invoke("save_credential", {
+      name: form.dataset.credential,
+      value: input.value,
+    });
+    input.value = "";
+    await updateCredentialStatus();
+    notify("Credential saved to macOS Keychain.");
+  } catch (error) {
+    notify(String(error));
+  }
+});
+root.addEventListener("input", (event) => {
+  const input = event.target as HTMLInputElement;
+  if (input.dataset.field) edit(input.dataset.field, input.value);
+  else if (input.id === "episode-search") {
+    state.query = input.value;
+    const matches = state.episodes.filter(
+      (e) =>
+        (state.filter === "all" ||
+          state.filter === e.series ||
+          (state.filter === "attention" &&
+            episodeStatus(e) === "Needs attention")) &&
+        `${e.title} ${e.number} ${SERIES[e.series].name}`
+          .toLowerCase()
+          .includes(state.query.toLowerCase()),
+    );
+    document.querySelector("#episode-results")!.innerHTML =
+      episodeRows(matches);
+  } else if (input.dataset.setting || input.dataset.config) {
+    if (input.dataset.setting)
+      (state.settings as unknown as Record<string, unknown>)[
+        input.dataset.setting
+      ] = input.value;
+    else
+      (
+        state.settings.series[input.dataset.series!] as unknown as Record<
+          string,
+          unknown
+        >
+      )[input.dataset.config!] = input.value;
+    void invoke("save_settings", { settings: state.settings }).catch((error) =>
+      notify(String(error)),
+    );
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (!state.modal) return;
+  if (event.key === "Escape") {
+    state.modal = false;
+    render();
+  }
+  if (event.key === "Tab") {
+    const buttons = [
+      ...document.querySelectorAll<HTMLButtonElement>(".modal button"),
+    ];
+    const first = buttons[0],
+      last = buttons.at(-1)!;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+});
+async function updateCredentialStatus() {
+  const slots = await invoke<string[]>("credential_status");
+  for (const element of document.querySelectorAll<HTMLElement>("[data-slot]"))
+    element.textContent = slots.includes(element.dataset.slot!)
+      ? "Saved in Keychain"
+      : "Not configured";
+}
+async function boot() {
+  if (!isTauri()) {
+    root.innerHTML =
+      '<div class="skeleton"><h1>Orlofsky Publishing Studio</h1><p>This interface runs inside the desktop app. Launch it with npm run tauri dev.</p></div>';
+    return;
+  }
+  [state.episodes, state.settings] = await Promise.all([
+    invoke<EpisodeView[]>("list_episodes"),
+    invoke<Settings>("get_settings"),
+  ]);
+  SERIES = state.settings.series;
+  await listen<string>("episode-changed", () => {
+    void refresh(true).catch((error) => notify(String(error)));
+  });
+  await listen<{ episodeId: string; operation: string; progress: number }>(
+    "upload-progress",
+    ({ payload }) => {
+      const e = state.episodes.find((e) => e.id === payload.episodeId);
+      if (e) {
+        const op = e.operations[payload.operation];
+        if (op) op.progress = payload.progress;
+        if (state.active === e.id && state.screen === "editor")
+          document.querySelector("#operations")!.innerHTML = operations(e);
+      }
+    },
+  );
+  render();
+}
+void boot().catch((error) => {
+  root.innerHTML =
+    '<div class="skeleton"><h1>Unable to open the local workspace</h1></div>';
+  notify(String(error));
+});

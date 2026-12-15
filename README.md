@@ -1,0 +1,60 @@
+# Rabbi Orlofsky Publishing CMS
+
+A personal macOS desktop publishing utility built with **Tauri 2, Rust, TypeScript, HTML, and CSS**. One editor and one canonical episode model support the main show, Parsha in Five, and Q&A.
+
+The Rust backend owns SQLite persistence, macOS Keychain credentials, API requests, media streaming, and persistent background jobs. The frontend handles presentation through Tauri commands and events. There is no hosted backend, cloud database, browser extension, or separately installed runtime required by the eventual `.app`. A temporary loopback listener is used only during Google OAuth.
+
+## Development
+
+Requires Node.js, Rust with `rustfmt` and Clippy, and Xcode Command Line Tools on macOS. These are development tools; users of the packaged app do not install them.
+
+```sh
+npm install
+rustup component add rustfmt clippy
+npm run tauri -- dev
+```
+
+Google connections require a **Desktop application** OAuth client with YouTube Data API v3 and Google Drive API enabled. Configure the client ID in Settings and its client secret in Keychain through the app. Authorization opens the system browser, uses PKCE, and stores refresh/access tokens in Keychain. Backblaze keys, Squarespace session credentials, and Torah Anytime credentials are also entered through Settings and stored in Keychain.
+
+For step-by-step credential setup, see [setup.md](setup.md).
+
+## Checks and packaging
+
+```sh
+npm run typecheck
+npm run lint
+npm run format:check
+npm run test:rust
+npm run lint:rust
+npm run tauri -- build --bundles app
+```
+
+The local build targets the current Mac architecture (Apple Silicon on this machine). The application bundle is generated in `src-tauri/target/release/bundle/macos/`. It is unsigned initially; macOS Gatekeeper may require explicit approval in System Settings → Privacy & Security. Signing, notarization, Windows 7 support, and automatic updates are not part of the initial build.
+
+## Formatting and the pre-commit hook
+
+`npm install` activates Husky. Before a commit:
+
+- **Prettier** formats staged TypeScript, JavaScript tooling, HTML, CSS, JSON, Markdown, and YAML.
+- **rustfmt** formats staged Rust files without recursively changing unrelated module files.
+- **Clippy** checks the Rust project with warnings treated as errors when Rust source or Cargo manifests/lockfiles are staged.
+
+The hook adds rustup's standard binary directory to PATH for GUI Git clients. Use `npm run format` and `npm run format:rust` to format manually. Do not use a Prettier Rust plugin; Rust's own tools are authoritative for Rust code.
+
+## Current implementation status
+
+Implemented foundations include the Rust episode/series model, shared deterministic formatting, timezone conversion with DST validation, SQLite records, Keychain credential commands, native media selection, persistent deduplicated jobs, bounded retries, recovery markers for uncertain resource creation, and a TypeScript interface migrated from the original browser prototype.
+
+Rust adapters contain streamed B2 uploads, ownership/collision checks, server-side copying, Google desktop OAuth, refresh handling, and resumable YouTube/Drive uploads. This code still needs controlled live integration testing. It must not be treated as a fully verified publishing workflow.
+
+Remaining work includes B2 multipart upload/copy and safe downstream cleanup, authenticated Squarespace 7.0 template/field verification and publishing, complete Drive sharing/filename synchronization and YouTube playlist/schedule readiness, and Torah Anytime ingestion/submission/readback. The private script and saved Upload Media page establish `desc`, `date_recorded`, and `schedule_publish`; API timezone semantics and scheduled publication still require verification. Torah Anytime submission is disabled until those are established. No production episodes have been modified.
+
+## Local data and generated files
+
+SQLite is stored in Tauri's application data directory (`~/Library/Application Support/com.rabbiorlofsky.publisher/` on macOS). Media references point to the selected local files; large media is streamed from disk rather than copied into the frontend or loaded entirely into memory. Keep the application running during uploads. Native publication schedules, once verified, must run on the destination after the app closes.
+
+`src-tauri/target/` contains compiled dependencies, test executables, and build caches. `node_modules/` contains frontend development dependencies. Both are gitignored and reproducible; neither is source code to commit. Cargo.lock and package-lock.json are retained for reproducible builds. `src/types/` is generated from Rust types by the Rust tests.
+
+The original browser JavaScript implementation has been removed. npm remains only for the TypeScript build, Tauri CLI, and development checks.
+
+**Never commit or bundle `docs/tatScript.gs`.** It contains private integration material, is gitignored, and is excluded from formatting. Credentials, tokens, and session cookies must stay out of source control and logs. Workspace exports omit Keychain credentials and job upload sessions.

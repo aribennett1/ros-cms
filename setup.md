@@ -1,0 +1,103 @@
+# Authentication setup
+
+This guide describes the authentication that the current desktop app is designed to use. It does **not** mean every publishing adapter is complete or live-tested. See [README.md](README.md#current-implementation-status) for implementation status.
+
+Open **Orlofsky Publishing Studio → Settings**. Secrets entered with **Save to Keychain** are stored in macOS Keychain under `com.rabbiorlofsky.publisher`. The app displays whether a credential exists without returning its value to the frontend. Client IDs, folder IDs, templates, and series settings are ordinary SQLite configuration.
+
+Keep real credentials out of this file, Git, screenshots, and issue reports. `docs/tatScript.gs` is private and must remain gitignored.
+
+## 1. YouTube and Google Drive
+
+### Create the Google application once
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and select or create a project for this personal app.
+2. In **APIs & Services → Library**, enable **YouTube Data API v3** and **Google Drive API**.
+3. In **Google Auth Platform**, configure the consent screen with an app name and your contact details. For a personal Google account, use an External audience and add the account you will sign in with as a test user while the app is in Testing.
+4. Create an OAuth client with application type **Desktop app**. Do not choose Web application or a service account. Copy its client ID and client secret; if downloading its JSON file, keep that file outside this repository.
+5. In the app's Settings, paste the client ID into **Desktop OAuth client ID**. This field saves automatically. Paste the client secret into **Google desktop client secret** and click **Save to Keychain**.
+
+A desktop client uses a temporary `http://127.0.0.1:<port>/oauth` callback. You do not configure a public callback server or a static website origin. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+
+### Connect the accounts
+
+1. Under **YouTube**, click **Connect in system browser**, select the Google account that owns or can manage the intended channel, and grant access. Return to the app when prompted.
+2. Click **Test connection** and check that the returned channel name is correct.
+3. Under **Google Drive**, click **Connect in system browser** and grant access. You can select the same Google account or another account.
+4. Click its **Test connection** and check the account name.
+
+The two connections are currently separate consent flows. YouTube requests `youtube.force-ssl`; Drive requests `drive.file`. Access and refresh tokens are saved in Keychain, and the backend refreshes access tokens when needed. Browser login does not require pasting tokens manually.
+
+For staging, enter a folder ID in **Drive staging folder ID**, or leave it blank to use My Drive. A folder URL ends in `/folders/FOLDER_ID`. The `drive.file` scope does not grant arbitrary access to every existing folder: folder selection/access still needs live verification in this app. If a folder is rejected, leave the ID blank for initial controlled testing. Per-series folder overrides are available below the account settings.
+
+### Troubleshooting
+
+- **Access blocked / test user required:** check the consent screen, audience, test users, and selected Google project.
+- **Invalid client / client secret:** verify both values belong to the same Desktop OAuth client.
+- **Callback timed out:** complete browser consent within three minutes, then reconnect if necessary.
+- **Wrong channel:** reconnect YouTube with the intended account/channel identity.
+- **API disabled / permission or quota error:** verify API enablement and project/account permissions. YouTube upload and scheduling restrictions can require additional project review.
+- **Refresh token stops working:** reconnect. External apps in Testing can receive refresh tokens with a seven-day lifetime for these scopes; authorization is not guaranteed to last indefinitely. See [Google's token expiration guidance](https://developers.google.com/identity/protocols/oauth2#expiration).
+
+## 2. Backblaze B2
+
+Backblaze's native API uses an application key rather than Google OAuth. The current app requires a key ID and application key entered once; it does not capture credentials from a browser login.
+
+1. Sign in to the [Backblaze console](https://secure.backblaze.com/).
+2. Go to **B2 Cloud Storage → Application Keys → Add a New Application Key**.
+3. Give the key a recognizable name, such as `orlofsky-publisher`. Create a normal application key; do not paste your master key into the app.
+4. Grant the access needed to list buckets and files, read files, and write/copy files. In the console, the Read and Write option supplies the main file access; ensure bucket-name listing is permitted where offered. Current operations use `listBuckets`, `listFiles`, `readFiles`, and `writeFiles`. Automatic deletion is not enabled in this build.
+5. Copy the **keyID** and **applicationKey** immediately; the secret is only shown at creation.
+6. In Settings → **Backblaze B2**, save **Application key ID** and **Application key** separately with **Save to Keychain**.
+7. Click **Test authorization**. The current test checks authorization and access to the main show's configured bucket, not every series.
+
+**Current key compatibility limitation:** the adapter uses `b2_authorize_account` v2 and one shared credential pair. Backblaze's newer keys restricted to a selected group of buckets require v4 authorization and are not supported yet. For all three series, the current implementation needs a standard key able to access all three buckets; if creating a new unrestricted key, choose the standard all-buckets option rather than a selected multi-bucket restriction. If granting all-bucket access is unsuitable, wait for scoped multi-bucket/per-series key support. A single-bucket key can only serve that bucket, and the main-bucket connection test will fail for a key scoped elsewhere. See [Backblaze's API version notes](https://www.backblaze.com/apidocs/b2-authorize-account).
+
+The series defaults already include:
+
+| Series         | Bucket                  | Directory   |
+| -------------- | ----------------------- | ----------- |
+| Main show      | `rabbi-orlofsky-show`   | `episodes/` |
+| Parsha in Five | `orlofsky-parasha-in-5` | Root        |
+| Q&A            | `Q-A-Podcast`           | Root        |
+
+Do not recreate these buckets or change existing production permissions just to configure the app. No Blubrry login is needed: it contributes the tracking URL prefix only.
+
+Reference: [Create and manage Backblaze application keys](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys).
+
+## 3. Squarespace 7.0 — credentials can be stored; publishing is not implemented
+
+Squarespace authentication is separate from YouTube/Drive, even if you use the same Google account to sign in to the website. Google API tokens cannot be reused as Squarespace editor session cookies.
+
+The current design uses your existing Squarespace editor session and its CSRF crumb. These Settings fields only store credentials; they do not yet provide a working Squarespace publishing connection. You can defer this section until authenticated 7.0 endpoint investigation is ready.
+
+For that investigation:
+
+1. Open [the site's Squarespace editor](https://rabbiorlofsky.squarespace.com/config/pages) in your normal browser and sign in. **Continue with Google** is fine if that is how your Squarespace account is configured.
+2. Open browser developer tools → **Network**, then reload the editor. Select an authenticated request to the same `rabbiorlofsky.squarespace.com` origin, such as an editor collection request.
+3. In its request headers, locate the **Cookie** header. Copy just its value into the app's **Session cookie header** field and click **Save to Keychain**. The value is a header string such as `name=value; other=value`, not an exported cookie JSON file. Treat the entire value as a credential.
+4. If the captured editor request includes **x-csrf-token**, copy that header's value into **CSRF crumb** and save it to Keychain. If it is absent, leave the crumb unconfigured until the authenticated workflow establishes the correct source. Do not invent a token or assume the Google access token belongs here.
+
+Do not paste a complete Copy as cURL command, cookie export, or network capture into Git or this document. There is no automatic browser-cookie import yet. Sessions expire and may need replacement; Keychain storage does not make a session permanent. Existing post templates, sponsorship locations, podcast fields, and native schedules still need verification against unpublished test drafts.
+
+## 4. Torah Anytime — credentials can be stored; submission is disabled
+
+The planned adapter will reuse the existing script's email/password login and save its resulting API token in Keychain. The current Settings controls store your credentials only; login, ingestion, and submission are not yet wired up.
+
+1. Use the credentials for the Torah Anytime account that has the existing speaker/upload permissions. They are the credentials used by the private publishing workflow, not Google OAuth tokens.
+2. Enter **Email** and **Password** under Settings → **Torah Anytime**, clicking **Save to Keychain** for each.
+3. Keep the private `docs/tatScript.gs` local for adapter development. Do not copy its credentials into source code or commit the script.
+4. Speaker/category configuration belongs in the appropriate series's **Torah Anytime configuration (JSON)**, without passwords or tokens. Use existing workflow identifiers; do not guess them.
+
+The saved Upload Media page confirms `desc`, `date_recorded`, and `schedule_publish`. Server timezone conversion, the final submission payload, and native scheduling remain unverified. **Submit to Torah Anytime** therefore stays disabled. Preparing an episode must never submit it automatically.
+
+## Before selecting media
+
+The job system starts eligible uploads automatically after media selection. Configure accounts and controlled test destinations first; there is no general Publish button protecting you from an upload. Test connection buttons verify account access, not the complete publishing workflow. The code has not yet been verified against live test resources end to end.
+
+For the first integration verification, use uniquely named B2 test objects, private YouTube test videos, and disposable Drive staging files. Leave existing production episodes alone. The app retains old audio versions and does not automatically delete existing YouTube videos or Drive staging files.
+
+## Replacing or removing saved credentials
+
+Use **Save to Keychain** with a new value to replace a saved credential and **Forget** to remove that particular entry. Reconnecting Google replaces the corresponding stored authorization; revoking access in your [Google account's connections](https://myaccount.google.com/connections) invalidates the provider grant. Delete an unused Backblaze application key from its console to revoke it.
+
+Workspace export includes episode metadata and non-secret configuration, but not Keychain credentials or job upload session URLs. A different Mac needs its own authentication setup.

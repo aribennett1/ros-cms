@@ -1,0 +1,367 @@
+use chrono::{NaiveDateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use ts_rs::TS;
+
+pub type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Series {
+    pub name: String,
+    pub short: String,
+    pub color: String,
+    pub bucket: String,
+    pub directory: String,
+    pub prefix: String,
+    pub description_template: String,
+    pub collection_id: String,
+    pub template_id: String,
+    pub playlist_id: String,
+    pub drive_folder: String,
+    pub torah_config: String,
+    pub sponsorship: bool,
+    pub enabled: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Settings {
+    pub google_client_id: String,
+    pub drive_folder: String,
+    pub timezone: String,
+    pub series: BTreeMap<String, Series>,
+    pub accounts: BTreeMap<String, String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let mut series = BTreeMap::new();
+        for (id, name, short, bucket, directory, tracking) in [
+            (
+                "main",
+                "The Rabbi Orlofsky Show",
+                "Main podcast",
+                "rabbi-orlofsky-show",
+                "episodes/",
+                "rabbi_orlofsky_show",
+            ),
+            (
+                "parsha",
+                "Parsha in Five",
+                "Parsha in Five",
+                "orlofsky-parasha-in-5",
+                "",
+                "3131462",
+            ),
+            ("qa", "Q&A Podcast", "Q&A", "Q-A-Podcast", "", "3956213"),
+        ] {
+            series.insert(id.into(),Series{name:name.into(),short:short.into(),color:match id {"main"=>"#416c55","parsha"=>"#aa8050",_=>"#6a6a97"}.into(),bucket:bucket.into(),directory:directory.into(),prefix:format!("https://media.blubrry.com/{tracking}/f000.backblazeb2.com/file/{bucket}/{directory}"),description_template:String::new(),collection_id:String::new(),template_id:String::new(),playlist_id:String::new(),drive_folder:String::new(),torah_config:String::new(),sponsorship:id=="main",enabled:vec!["backblaze".into(),"youtube".into(),"drive".into(),"squarespace".into(),"torah".into()]});
+        }
+        Self {
+            google_client_id: String::new(),
+            drive_folder: String::new(),
+            timezone: "America/New_York".into(),
+            series,
+            accounts: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Media {
+    pub name: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub identity: String,
+    #[ts(type = "number")]
+    pub modified: u64,
+    pub kind: String,
+    pub path: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Resource {
+    pub id: String,
+    pub url: String,
+    pub identity: String,
+    pub object_name: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    pub verified: bool,
+    pub shared: bool,
+    pub published: bool,
+    pub episode_id: String,
+    pub previous: Vec<Resource>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Operation {
+    pub status: String,
+    pub message: String,
+    pub progress: f64,
+    pub fingerprint: String,
+    pub last_success: Option<String>,
+    pub confirmed_publication: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Episode {
+    pub id: String,
+    pub series: String,
+    pub title: String,
+    pub number: Option<u32>,
+    pub parsha: String,
+    pub year: i32,
+    pub date: String,
+    pub time: String,
+    pub timezone: String,
+    pub recorded_date: String,
+    pub recorded_time: String,
+    pub publish_at: Option<String>,
+    pub sponsorship: String,
+    pub description_override: Option<String>,
+    pub slug_override: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revision: u32,
+    pub media: BTreeMap<String, Media>,
+    pub remote: BTreeMap<String, Resource>,
+    pub operations: BTreeMap<String, Operation>,
+    pub submitted: Option<serde_json::Value>,
+}
+impl Episode {
+    pub fn new(series: &str, number: Option<u32>, timezone: &str) -> Result<Self> {
+        if !["main", "parsha", "qa"].contains(&series) {
+            return Err("Unknown series".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            series: series.into(),
+            title: String::new(),
+            number,
+            parsha: String::new(),
+            year: chrono::Datelike::year(&Utc::now()),
+            date: String::new(),
+            time: "20:00".into(),
+            timezone: timezone.into(),
+            recorded_date: String::new(),
+            recorded_time: String::new(),
+            publish_at: None,
+            sponsorship: String::new(),
+            description_override: None,
+            slug_override: None,
+            created_at: now.clone(),
+            updated_at: now,
+            revision: 0,
+            media: BTreeMap::new(),
+            remote: BTreeMap::new(),
+            operations: BTreeMap::new(),
+            submitted: None,
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct Derived {
+    pub title: String,
+    pub slug: String,
+    pub filename: String,
+    pub object_name: String,
+    pub description: String,
+    pub audio_url: String,
+    pub suggested_audio_url: String,
+    pub youtube_url: String,
+    pub schedule_error: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/")]
+pub struct EpisodeView {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub episode: Episode,
+    pub computed: Derived,
+}
+pub fn slug(value: &str) -> String {
+    value
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+pub fn encode_filename(value: &str) -> String {
+    urlencoding::encode(value).replace("%20", "+")
+}
+pub fn publication(date: &str, time: &str, zone: &str) -> Result<Option<String>> {
+    if date.is_empty() || time.is_empty() {
+        return Ok(None);
+    }
+    let tz: chrono_tz::Tz = zone.parse().map_err(|_| "Unknown publication timezone")?;
+    let local = NaiveDateTime::parse_from_str(&format!("{date}T{time}"), "%Y-%m-%dT%H:%M")
+        .map_err(|_| "Invalid publication date or time")?;
+    match tz.from_local_datetime(&local) {
+        chrono::LocalResult::Single(dt) => Ok(Some(
+            dt.with_timezone(&Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )),
+        chrono::LocalResult::Ambiguous(_, _) => Err(
+            "This time occurs twice during daylight saving changes. Choose another time.".into(),
+        ),
+        chrono::LocalResult::None => Err(
+            "This time does not exist during daylight saving changes. Choose another time.".into(),
+        ),
+    }
+}
+pub fn derive(e: &Episode, s: &Settings) -> Derived {
+    let c = &s.series[&e.series];
+    let title = if e.series == "main" {
+        format!(
+            "{} (Ep. {})",
+            if e.title.is_empty() {
+                "Untitled episode"
+            } else {
+                &e.title
+            },
+            e.number.unwrap_or(1)
+        )
+    } else if e.title.is_empty() {
+        "Untitled episode".into()
+    } else {
+        e.title.clone()
+    };
+    let filename = if e.title.trim().is_empty() {
+        format!("draft-{}.mp3", e.id)
+    } else {
+        format!(
+            "{}.mp3",
+            e.title
+                .trim()
+                .trim_end_matches(".mp3")
+                .replace(['/', '\\', '\0'], "-")
+        )
+    };
+    let generated_slug = match e.series.as_str() {
+        "main" => e.number.map(|n| n.to_string()).unwrap_or_default(),
+        "parsha" => slug(&format!("{} {}", e.parsha, e.year)),
+        _ => slug(&e.title),
+    };
+    let boilerplate = c
+        .description_template
+        .replace("{title}", &e.title)
+        .replace(
+            "{number}",
+            &e.number.map(|n| n.to_string()).unwrap_or_default(),
+        )
+        .replace("{parsha}", &e.parsha)
+        .replace("{year}", &e.year.to_string());
+    let description = e.description_override.clone().unwrap_or_else(|| {
+        [
+            if c.sponsorship {
+                e.sponsorship.trim()
+            } else {
+                ""
+            },
+            boilerplate.as_str(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    });
+    Derived {
+        title,
+        slug: e.slug_override.clone().unwrap_or(generated_slug),
+        object_name: format!("{}{}", c.directory, filename),
+        suggested_audio_url: format!("{}{}", c.prefix, encode_filename(&filename)),
+        filename,
+        description,
+        audio_url: e
+            .remote
+            .get("audio")
+            .map(|r| r.url.clone())
+            .unwrap_or_default(),
+        youtube_url: e
+            .remote
+            .get("youtube")
+            .map(|r| format!("https://www.youtube.com/watch?v={}", r.id))
+            .unwrap_or_default(),
+        schedule_error: publication(&e.date, &e.time, &e.timezone).err(),
+    }
+}
+pub fn view(e: Episode, s: &Settings) -> EpisodeView {
+    let computed = derive(&e, s);
+    EpisodeView {
+        episode: e,
+        computed,
+    }
+}
+pub fn fingerprint(value: &impl Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).expect("serializable state"))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_and_urls() {
+        let s = Settings::default();
+        for (id, tracking) in [
+            ("main", "rabbi_orlofsky_show"),
+            ("parsha", "3131462"),
+            ("qa", "3956213"),
+        ] {
+            let mut e = Episode::new(id, Some(12), &s.timezone).unwrap();
+            e.title = "A + B שלום".into();
+            let d = derive(&e, &s);
+            assert!(d.suggested_audio_url.contains(tracking));
+            assert!(d
+                .suggested_audio_url
+                .ends_with("A+%2B+B+%D7%A9%D7%9C%D7%95%D7%9D.mp3"));
+        }
+    }
+    #[test]
+    fn timezones() {
+        assert_eq!(
+            publication("2026-12-15", "09:00", "America/New_York")
+                .unwrap()
+                .unwrap(),
+            "2026-12-15T14:00:00Z"
+        );
+        assert_eq!(
+            publication("2026-07-15", "09:00", "America/New_York")
+                .unwrap()
+                .unwrap(),
+            "2026-07-15T13:00:00Z"
+        );
+        assert!(publication("2026-03-08", "02:30", "America/New_York").is_err());
+        assert!(publication("2026-11-01", "01:30", "America/New_York").is_err());
+    }
+    #[test]
+    fn descriptions_and_overrides() {
+        let mut s = Settings::default();
+        s.series.get_mut("main").unwrap().description_template = "{title}\nEpisode {number}".into();
+        let mut e = Episode::new("main", Some(17), &s.timezone).unwrap();
+        e.title = "Faith".into();
+        e.sponsorship = "Dedicated to learning".into();
+        assert_eq!(
+            derive(&e, &s).description,
+            "Dedicated to learning\n\nFaith\nEpisode 17"
+        );
+        e.description_override = Some("Custom\nMultiline".into());
+        e.slug_override = Some("custom".into());
+        e.title = "Changed".into();
+        assert_eq!(derive(&e, &s).description, "Custom\nMultiline");
+        assert_eq!(derive(&e, &s).slug, "custom");
+    }
+}

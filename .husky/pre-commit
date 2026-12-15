@@ -1,0 +1,8 @@
+# GUI Git clients may not inherit rustup's PATH.
+export PATH="$HOME/.cargo/bin:$PATH"
+
+npx --no-install lint-staged || exit 1
+
+if [ -n "$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs' 'Cargo.toml' 'Cargo.lock' '**/Cargo.toml' '**/Cargo.lock')" ]; then
+  cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings || exit 1
+fi

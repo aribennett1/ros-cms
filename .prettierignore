@@ -1,0 +1,9 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+docs/tatScript.gs
+src-tauri/target/
+src-tauri/gen/
+src/types/
+src-tauri/bindings/

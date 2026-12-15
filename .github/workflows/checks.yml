@@ -1,0 +1,49 @@
+name: Check and package macOS
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint:rust
+      - run: npm run test:rust
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run tauri -- build --target aarch64-apple-darwin --bundles app
+      - name: Archive app
+        run: ditto -c -k --sequesterRsrc --keepParent 'src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Orlofsky Publishing Studio.app' Orlofsky-Publishing-Studio-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orlofsky-Publishing-Studio-macos-arm64
+          path: Orlofsky-Publishing-Studio-macos-arm64.zip
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Orlofsky-Publishing-Studio-macos-arm64
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: Orlofsky-Publishing-Studio-macos-arm64.zip

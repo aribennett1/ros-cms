@@ -1,0 +1,218 @@
+use crate::{
+    domain::*,
+    integrations::{backblaze, google},
+    jobs::{complete, Failure, Job},
+    AppState,
+};
+use chrono::Utc;
+use serde_json::json;
+use std::sync::Arc;
+use tauri::Emitter;
+fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
+    let d = derive(e, s);
+    match operation {
+        "audio" => e.media.get("audio").map(|m| m.identity.clone()),
+        "audioRename" => e
+            .remote
+            .get("audio")
+            .map(|r| fingerprint(&(r.identity.as_str(), d.object_name))),
+        "youtube" | "driveVideo" => e.media.get("video").map(|m| m.identity.clone()),
+        "driveThumbnail" => e.media.get("thumbnail").map(|m| m.identity.clone()),
+        "youtubeThumbnail" => e.remote.get("youtube").and_then(|r| {
+            e.media
+                .get("thumbnail")
+                .map(|m| fingerprint(&(&r.id, &m.identity)))
+        }),
+        "youtubeMetadata" => e.remote.get("youtube").map(|r| {
+            fingerprint(&(
+                &r.id,
+                d.title,
+                d.description,
+                &e.publish_at,
+                e.media.get("thumbnail").map(|m| &m.identity),
+                e.operations
+                    .get("youtubeThumbnail")
+                    .map(|op| &op.fingerprint),
+            ))
+        }),
+        _ => None,
+    }
+}
+pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
+    let mut ops = vec![];
+    let enabled = &s.series[&e.series].enabled;
+    for (op, kind, platform) in [
+        ("audio", "audio", "backblaze"),
+        ("youtube", "video", "youtube"),
+        ("driveVideo", "video", "drive"),
+        ("driveThumbnail", "thumbnail", "drive"),
+    ] {
+        if enabled.iter().any(|p| p == platform) {
+            if let Some(media) = e.media.get(kind) {
+                if e.remote.get(op).map(|r| r.identity.as_str()) != Some(media.identity.as_str()) {
+                    ops.push(op);
+                }
+            }
+        }
+    }
+    let d = derive(e, s);
+    if enabled.iter().any(|p| p == "backblaze")
+        && e.remote
+            .get("audio")
+            .is_some_and(|r| r.object_name != d.object_name)
+        && e.remote.get("audio").map(|r| r.identity.as_str())
+            == e.media.get("audio").map(|m| m.identity.as_str())
+    {
+        ops.push("audioRename")
+    }
+    let quiet = chrono::DateTime::parse_from_rfc3339(&e.updated_at)
+        .map(|dt| Utc::now().timestamp_millis() - dt.timestamp_millis() > 900)
+        .unwrap_or(true);
+    if quiet && e.remote.contains_key("youtube") {
+        ops.push("youtubeMetadata");
+        if e.media.contains_key("thumbnail") {
+            ops.push("youtubeThumbnail");
+        }
+    }
+    for op in ops {
+        if let Some(fp) = current_fingerprint(e, s, op) {
+            state.db.cancel_pending(&e.id, op, &fp)?;
+            state.db.queue(e, op, fp)?;
+        }
+    }
+    Ok(())
+}
+pub async fn worker(state: Arc<AppState>) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    loop {
+        if let (Ok(episodes), Ok(settings)) = (state.db.list(), state.db.settings()) {
+            for e in episodes {
+                let _ = plan(&state, &e, &settings);
+            }
+        }
+        while let Ok(permit) = slots.clone().try_acquire_owned() {
+            match state.db.claim() {
+                Ok(Some(job)) => {
+                    let s = state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
+                        run(s, job).await;
+                    });
+                }
+                _ => break,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    }
+}
+async fn run(state: Arc<AppState>, mut job: Job) {
+    let outcome = execute(state.clone(), &mut job).await;
+    complete(&mut job, outcome);
+    let _ = state.db.save_job(&job);
+    let settings = state.db.settings().ok();
+    let _ = state.db.update(&job.episode_id, |e| {
+        let current = settings
+            .as_ref()
+            .and_then(|s| current_fingerprint(e, s, &job.operation));
+        let stale = current.as_ref() != Some(&job.fingerprint);
+        let op = e.operations.entry(job.operation.clone()).or_default();
+        op.status = match job.state.as_str() {
+            "Completed" => {
+                if job.operation == "youtubeMetadata"
+                    && job
+                        .result
+                        .as_ref()
+                        .and_then(|v| v["publishAt"].as_str())
+                        .is_some()
+                    && !stale
+                {
+                    "Scheduled"
+                } else {
+                    "Synchronized"
+                }
+            }
+            "Pending" => "Changes pending",
+            other => other,
+        }
+        .into();
+        if stale && job.state == "Completed" {
+            op.status = "Changes pending".into();
+        }
+        op.message = job.message.clone();
+        op.progress = job.progress;
+        op.fingerprint = job.fingerprint.clone();
+        if job.state == "Completed" {
+            op.last_success = Some(Utc::now().to_rfc3339());
+            if job.operation == "youtubeMetadata" {
+                op.confirmed_publication = job
+                    .result
+                    .as_ref()
+                    .and_then(|v| v["publishAt"].as_str())
+                    .map(str::to_string);
+            }
+        }
+        Ok(())
+    });
+    let _ = state.handle.emit("episode-changed", &job.episode_id);
+}
+async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(), Failure> {
+    let e = state.db.get(&job.episode_id)?;
+    let settings = state.db.settings()?;
+    if current_fingerprint(&e, &settings, &job.operation).as_ref() != Some(&job.fingerprint) {
+        return Err(Failure::permanent("Desired state changed before the job started. The current operation is queued separately."));
+    }
+    state.db.update(&e.id, |e| {
+        let op = e.operations.entry(job.operation.clone()).or_default();
+        op.status = if ["audio", "youtube", "driveVideo", "driveThumbnail"]
+            .contains(&job.operation.as_str())
+        {
+            "Uploading"
+        } else {
+            "Synchronizing"
+        }
+        .into();
+        op.fingerprint = job.fingerprint.clone();
+        op.message.clear();
+        Ok(())
+    })?;
+    let _ = state.handle.emit("episode-changed", &e.id);
+    match job.operation.as_str() {
+        "audio" | "audioRename" => {
+            let result = backblaze::run(state.clone(), job, &e).await?;
+            state.db.update(&e.id, |e| {
+                e.remote.insert("audio".into(), result);
+                Ok(())
+            })?;
+        }
+        "youtube" | "driveVideo" | "driveThumbnail" => {
+            if job.operation == "youtube" && e.remote.contains_key("youtube") {
+                return Err(Failure::permanent(
+                    "A YouTube video is already attached. Replacement requires explicit review.",
+                ));
+            }
+            let result = google::upload(state.clone(), job, &e).await?;
+            state.db.update(&e.id, |e| {
+                let mut result = result;
+                if let Some(old) = e.remote.get(&job.operation) {
+                    result.previous.push(old.clone());
+                }
+                e.remote.insert(job.operation.clone(), result);
+                Ok(())
+            })?;
+        }
+        "youtubeMetadata" => {
+            let confirmed = google::metadata(&state, &e).await?;
+            job.result = Some(json!({"publishAt":confirmed}));
+        }
+        "youtubeThumbnail" => google::thumbnail(&state, &e).await?,
+        _ => {
+            return Err(Failure::permanent(
+                "This platform operation is not yet verified",
+            ))
+        }
+    }
+    let _ = state
+        .handle
+        .emit("job-completed", json!({"episodeId":e.id,"jobId":job.id}));
+    Ok(())
+}

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+.DS_Store
+docs/tatScript.gs
+
+# Rust / Tauri generated build output
+src-tauri/target/
+src-tauri/gen/schemas/

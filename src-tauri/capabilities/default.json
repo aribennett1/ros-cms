@@ -1,0 +1,6 @@
+{
+  "identifier": "main-capability",
+  "description": "Only the local studio window can receive application events. Files and networks are handled by scoped Rust commands.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
