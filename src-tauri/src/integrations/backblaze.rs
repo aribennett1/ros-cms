@@ -146,6 +146,35 @@ async fn verify(b2: &B2, file: &Value) -> Outcome<()> {
     }
     Ok(())
 }
+async fn linked_at_path(
+    b2: &B2,
+    job: &mut Job,
+    state: &AppState,
+    e: &Episode,
+    media_identity: &str,
+    object_name: &str,
+    public_url: &str,
+) -> Outcome<Option<Resource>> {
+    let Some(existing) = b2.find(object_name).await? else {
+        return Ok(None);
+    };
+    let owner = existing["fileInfo"]["episode_id"].as_str();
+    let identity = existing["fileInfo"]["media_identity"].as_str();
+    if owner != Some(&e.id) {
+        return Err(Failure::permanent("B2 filename collision: this object belongs to another episode. Change the title before retrying."));
+    }
+    if identity == Some(media_identity) {
+        verify(b2, &existing).await?;
+        job.require_listed_object = false;
+        job.result = Some(existing.clone());
+        state.db.save_job(job)?;
+        return resource(&existing, e, public_url.into()).map(Some);
+    }
+    if job.operation == "audioRename" {
+        return Err(Failure::permanent("The desired object name contains a different audio version. Review the collision before copying."));
+    }
+    Ok(None)
+}
 pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Resource> {
     let settings = state.db.settings()?;
     let c = &settings.series[&e.series];
@@ -155,9 +184,41 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
         .media
         .get("audio")
         .ok_or_else(|| Failure::permanent("Select audio first"))?;
+    if let Some(existing) = linked_at_path(
+        &b2,
+        job,
+        &state,
+        e,
+        &media.identity,
+        &d.object_name,
+        &d.suggested_audio_url,
+    )
+    .await?
+    {
+        return Ok(existing);
+    }
+    if job.require_listed_object {
+        job.require_listed_object = false;
+        state.db.save_job(job)?;
+        return Err(Failure::permanent(format!(
+            "No audio file is listed at “{}” in bucket “{}”. Open Backblaze with that exact path (Settings → series bucket and directory), or use Upload again.",
+            d.object_name, c.bucket
+        )));
+    }
     // A persisted response is reconciled without creating another object.
     if let Some(data) = &job.result {
         verify(&b2, data).await?;
+        if data["fileName"].as_str() != Some(d.object_name.as_str()) {
+            return Err(Failure::permanent(
+                "The saved upload reference points at a different object name than this episode expects. Use Upload again after review.",
+            ));
+        }
+        if b2.find(&d.object_name).await?.is_none() {
+            return Err(Failure::permanent(format!(
+                "The saved upload file ID is not listed at “{}”. The file may be hidden or removed. Use Upload again.",
+                d.object_name
+            )));
+        }
         return resource(
             data,
             e,
@@ -173,22 +234,6 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
                 )
             ),
         );
-    }
-    if let Some(existing) = b2.find(&d.object_name).await? {
-        let owner = existing["fileInfo"]["episode_id"].as_str();
-        let identity = existing["fileInfo"]["media_identity"].as_str();
-        if owner != Some(&e.id) {
-            return Err(Failure::permanent("B2 filename collision: this object belongs to another episode. Change the title before retrying."));
-        }
-        if identity == Some(&media.identity) {
-            verify(&b2, &existing).await?;
-            job.result = Some(existing.clone());
-            state.db.save_job(job)?;
-            return resource(&existing, e, d.suggested_audio_url);
-        }
-        if job.operation == "audioRename" {
-            return Err(Failure::permanent("The desired object name contains a different audio version. Review the collision before copying."));
-        }
     }
     if job.operation == "audioRename" {
         let current = e
@@ -269,6 +314,110 @@ pub async fn run(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Re
 pub async fn test(state: &AppState, bucket: &str) -> Outcome<()> {
     B2::connect(state, bucket).await?;
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct ListingMatch {
+    pub bucket: String,
+    pub object_name: String,
+    pub file_id: String,
+    pub bytes: u64,
+}
+
+pub enum TrackedListing {
+    Valid(ListingMatch),
+    Relinked(Resource),
+}
+
+fn file_belongs_to_episode(file: &Value, e: &Episode, media_identity: &str) -> bool {
+    file["fileInfo"]["episode_id"].as_str() == Some(e.id.as_str())
+        && file["fileInfo"]["media_identity"].as_str() == Some(media_identity)
+}
+
+fn listing_match(bucket: &str, file: &Value) -> ListingMatch {
+    ListingMatch {
+        bucket: bucket.into(),
+        object_name: file["fileName"].as_str().unwrap_or_default().into(),
+        file_id: file["fileId"].as_str().unwrap_or_default().into(),
+        bytes: file["contentLength"].as_u64().unwrap_or_default(),
+    }
+}
+
+async fn matches_tracked(
+    b2: &B2,
+    e: &Episode,
+    remote: &Resource,
+    media_identity: &str,
+    bucket: &str,
+) -> Outcome<Option<ListingMatch>> {
+    let Some(file) = b2.find(&remote.object_name).await? else {
+        return Ok(None);
+    };
+    if file["fileId"].as_str() != Some(remote.id.as_str()) {
+        return Ok(None);
+    }
+    if !file_belongs_to_episode(&file, e, media_identity) {
+        return Ok(None);
+    }
+    verify(b2, &file).await?;
+    Ok(Some(listing_match(bucket, &file)))
+}
+
+async fn listing_for_episode(
+    b2: &B2,
+    e: &Episode,
+    media_identity: &str,
+    object_name: &str,
+) -> Outcome<Option<Value>> {
+    let Some(existing) = b2.find(object_name).await? else {
+        return Ok(None);
+    };
+    if !file_belongs_to_episode(&existing, e, media_identity) {
+        return Ok(None);
+    }
+    verify(b2, &existing).await?;
+    Ok(Some(existing))
+}
+
+pub async fn reconcile_tracked_listing(state: &AppState, e: &Episode) -> Outcome<TrackedListing> {
+    let settings = state.db.settings()?;
+    let c = &settings.series[&e.series];
+    let media = e
+        .media
+        .get("audio")
+        .ok_or_else(|| Failure::permanent("Select podcast audio first."))?;
+    let remote = e.remote.get("audio").ok_or_else(|| {
+        Failure::permanent("This episode has no tracked Backblaze audio to verify.")
+    })?;
+    let d = derive(e, &settings);
+    let b2 = B2::connect(state, &c.bucket).await?;
+    if let Some(found) = matches_tracked(&b2, e, remote, &media.identity, &c.bucket).await? {
+        return Ok(TrackedListing::Valid(found));
+    }
+    if remote.object_name != d.object_name {
+        if let Some(file) = listing_for_episode(&b2, e, &media.identity, &d.object_name).await? {
+            return resource(&file, e, d.suggested_audio_url).map(TrackedListing::Relinked);
+        }
+    }
+    for old in &remote.previous {
+        if old.object_name.is_empty() || old.object_name == remote.object_name {
+            continue;
+        }
+        if let Some(file) = listing_for_episode(&b2, e, &media.identity, &old.object_name).await? {
+            return resource(&file, e, d.suggested_audio_url).map(TrackedListing::Relinked);
+        }
+    }
+    Err(Failure::permanent(format!(
+        "No file with this episode’s metadata is listed at “{}” or “{}” in bucket “{}”. The Backblaze web UI only shows files when you open that bucket and search the full path (folders included). After a title change, wait for **Audio filename** and cleanup, or use Upload again.",
+        remote.object_name, d.object_name, c.bucket
+    )))
+}
+
+pub fn listing_match_message(found: &ListingMatch) -> String {
+    format!(
+        "API listing: bucket “{}”, path “{}”, file ID {}, {:} bytes. In Backblaze, open that bucket and search this exact path (not the public podcast URL).",
+        found.bucket, found.object_name, found.file_id, found.bytes,
+    )
 }
 
 fn trusted_upload_url(value: &str) -> Outcome<url::Url> {

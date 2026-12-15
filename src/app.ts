@@ -24,6 +24,21 @@ const OP_NAMES: Record<string, string> = {
   driveVideoSharing: "Drive video sharing",
   driveVideoCleanup: "Drive video permanent deletion",
 };
+const REVIEW_RESUME: Record<
+  string,
+  { reconcile: string; retry: string; hint: string }
+> = {
+  audio: {
+    reconcile: "File is in Backblaze",
+    retry: "Upload again",
+    hint: "No URLs or file IDs to paste — the app checks your bucket using this episode’s filename and metadata.",
+  },
+  audioRename: {
+    reconcile: "Rename is in Backblaze",
+    retry: "Retry rename",
+    hint: "No manual IDs needed — the app verifies the destination object name in Backblaze.",
+  },
+};
 const derived = (episode: EpisodeView, _settings: Settings) => episode.computed;
 const root = document.querySelector<HTMLDivElement>("#app")!;
 const state: {
@@ -284,7 +299,14 @@ function operations(e) {
                 "This series still needs a captured duplication/save workflow. Native scheduling is not implemented.",
             }
           : e.operations[key] || { status: "Not started" };
-      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">${key === "squarespace" ? "Verify connection & retry" : "Retry operation"}</button>` : ""}${op.status === "Review required" ? "<p>Inspect the destination before any restart. Automatic retry is paused.</p>" : ""}</div>`;
+      const review = REVIEW_RESUME[key];
+      const reviewControls =
+        op.status === "Review required"
+          ? review
+            ? `<p>Automatic retry is paused until you check the remote destination.</p><p class="meta">${esc(review.hint)}</p><button data-action="resume-review-reconcile" data-id="${esc(key)}">${esc(review.reconcile)}</button> <button data-action="resume-review-retry" data-id="${esc(key)}">${esc(review.retry)}</button>`
+            : "<p>Inspect the destination before any restart. In-app review recovery for this operation is not available yet.</p>"
+          : "";
+      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">${key === "squarespace" ? "Verify connection & retry" : "Retry operation"}</button>` : ""}${reviewControls}</div>`;
     })
     .join("");
 }
@@ -304,7 +326,18 @@ function remoteLinks(e) {
           `<div class="meta">${name}</div>${name === "Drive video" && e.remote.driveVideo?.deletedAt ? '<span class="url">Permanently deleted after Torah Anytime submission</span>' : safeLink(url)}`,
       )
       .join("") +
-    `<div class="meta">Audio size</div><span class="url">${e.media.audio ? e.media.audio.size.toLocaleString() + " bytes" : "No audio selected"}</span><div class="meta">Desired audio filename</div><span class="url">${esc(d.filename)}</span><div class="meta">Preview only · not yet uploaded</div><span class="url">${esc(d.suggestedAudioUrl)}</span>`
+    (() => {
+      const tracked = e.remote.audio?.objectName;
+      const expected = d.objectName;
+      const pathDrift =
+        tracked && tracked !== expected
+          ? `<p class="danger-text">Title changed: tracked path is “${esc(tracked)}”, but the current title expects “${esc(expected)}”. The app copies to the new path via <strong>Audio filename</strong>, then deletes the old name after <strong>Backblaze original file cleanup</strong>. Neither name may appear until those rows finish.</p>`
+          : "";
+      const verifyBtn = e.remote.audio
+        ? '<button data-action="recheck-backblaze" data-id="audio">Verify on Backblaze</button><p class="meta">Checks the tracked path and the current title path in the bucket (not the Backblaze web UI cache). Relinks or re-queues upload if needed.</p>'
+        : "";
+      return `<div class="meta">Audio size</div><span class="url">${e.media.audio ? e.media.audio.size.toLocaleString() + " bytes" : "No audio selected"}</span><div class="meta">Current title path (search in B2)</div><span class="url">${esc(expected)}</span>${tracked ? `<div class="meta">Tracked path (saved in this Mac)</div><span class="url">${esc(tracked)}</span><div class="meta">Backblaze file ID</div><span class="url">${esc(e.remote.audio.id)}</span>` : ""}<div class="meta">Series bucket (Settings)</div><span class="url">${esc(state.settings.series[e.series]?.bucket || "—")}</span><div class="meta">MP3 filename only</div><span class="url">${esc(d.filename)}</span><div class="meta">Public URL prefix</div><span class="url">${esc(d.suggestedAudioUrl)}</span>${pathDrift}${verifyBtn}`;
+    })()
   );
 }
 function safeLink(url) {
@@ -724,6 +757,35 @@ root.addEventListener("click", async (event) => {
       if (state.active === episodeId && state.screen === "editor") render();
       notify(
         "Torah Anytime submission authorized. The final calls will use the reviewed metadata.",
+      );
+    } else if (action === "recheck-backblaze") {
+      const episodeId = state.active;
+      const updated = await invoke<EpisodeView>("recheck_backblaze_audio", {
+        id: episodeId,
+      });
+      state.episodes[state.episodes.findIndex((x) => x.id === updated.id)] =
+        updated;
+      if (state.active === episodeId && state.screen === "editor") render();
+      notify(
+        updated.operations.audio?.message ||
+          (updated.operations.audio?.status === "Failed"
+            ? "Backblaze file was not listed. See the Backblaze audio row."
+            : "Backblaze check finished."),
+      );
+    } else if (
+      action === "resume-review-reconcile" ||
+      action === "resume-review-retry"
+    ) {
+      const reupload = action === "resume-review-retry";
+      await invoke("resume_review", {
+        id: state.active,
+        operation: id,
+        reupload,
+      });
+      notify(
+        reupload
+          ? "Upload queued. The worker will start when credentials are unlocked."
+          : "Backblaze check queued. No manual IDs are required.",
       );
     } else if (action === "retry") {
       if (id === "squarespace") {

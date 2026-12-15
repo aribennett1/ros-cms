@@ -3,6 +3,7 @@ mod credential_slots;
 mod domain;
 mod integrations;
 mod jobs;
+mod review_resume;
 mod storage;
 mod sync;
 mod torah_topics;
@@ -386,6 +387,86 @@ fn submit_torah(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeVi
     Ok(view(state.db.get(&id)?, &settings))
 }
 #[tauri::command]
+async fn recheck_backblaze_audio(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<EpisodeView> {
+    auth::ready()
+        .then_some(())
+        .ok_or("Unlock credentials first")?;
+    auth::get("b2-key-id")?;
+    auth::get("b2-application-key")?;
+    let settings = state.db.settings()?;
+    let episode = state.db.get(&id)?;
+    if episode.remote.contains_key("audio") {
+        match integrations::backblaze::reconcile_tracked_listing(&state, &episode).await {
+            Ok(integrations::backblaze::TrackedListing::Valid(found)) => {
+                let message = integrations::backblaze::listing_match_message(&found);
+                state.db.update(&id, |e| {
+                    let op = e.operations.entry("audio".into()).or_default();
+                    op.status = "Synchronized".into();
+                    op.message = message;
+                    Ok(())
+                })?;
+            }
+            Ok(integrations::backblaze::TrackedListing::Relinked(resource)) => {
+                state.db.update(&id, |e| {
+                    e.remote.insert("audio".into(), resource);
+                    let op = e.operations.entry("audio".into()).or_default();
+                    op.status = "Synchronized".into();
+                    op.message =
+                        "Relinked to the file listed at this episode’s current Backblaze path."
+                            .into();
+                    Ok(())
+                })?;
+                let refreshed = state.db.get(&id)?;
+                sync::plan(&state, &refreshed, &settings)?;
+            }
+            Err(error) => {
+                let message = error.message;
+                state.db.update(&id, |e| {
+                    e.remote.remove("audio");
+                    let op = e.operations.entry("audio".into()).or_default();
+                    op.status = "Failed".into();
+                    op.message = message;
+                    Ok(())
+                })?;
+                let refreshed = state.db.get(&id)?;
+                sync::plan(&state, &refreshed, &settings)?;
+            }
+        }
+    }
+    let settings = state.db.settings()?;
+    Ok(view(state.db.get(&id)?, &settings))
+}
+#[tauri::command]
+fn resume_review(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    operation: String,
+    reupload: bool,
+) -> Result<()> {
+    auth::ready()
+        .then_some(())
+        .ok_or("Unlock credentials first")?;
+    if review_resume::supports(&operation) {
+        auth::get("b2-key-id")?;
+        auth::get("b2-application-key")?;
+    }
+    review_resume::apply(
+        &state.db,
+        &id,
+        &operation,
+        if reupload {
+            review_resume::ReviewResumeAction::RetryWrite
+        } else {
+            review_resume::ReviewResumeAction::Reconcile
+        },
+    )?;
+    let _ = state.handle.emit("episode-changed", &id);
+    Ok(())
+}
+#[tauri::command]
 fn retry_operation(state: State<'_, Arc<AppState>>, id: String, operation: String) -> Result<()> {
     if operation == "squarespace" {
         auth::ready()
@@ -517,6 +598,8 @@ pub fn run() {
             inspect_squarespace_template,
             save_squarespace_draft,
             test_connection,
+            recheck_backblaze_audio,
+            resume_review,
             retry_operation,
             submit_torah,
             open_link,
