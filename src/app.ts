@@ -45,6 +45,9 @@ const state: {
 let SERIES: Settings["series"];
 const thumbnailUrls = new Map<string, string>();
 let noticeTimer: ReturnType<typeof setTimeout>;
+let squarespaceBusy = false;
+let squarespaceBrowser = false;
+let squarespaceMessage = "";
 const esc = (value: unknown) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -298,7 +301,7 @@ function torahPreview(e: EpisodeView) {
 }
 function settingsScreen() {
   const settings = state.settings;
-  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. macOS Keychain stores credentials.</p></div></div><div class="settings-grid"><section class="card"><h2>Google accounts</h2><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in Keychain.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card"><h2>Squarespace 7.0</h2>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>Rust removes the browser origin restriction. Existing collection templates, field mappings, and unpublished write payloads still need authenticated verification.</p><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your Keychain credentials for a bearer token, also stored in Keychain. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded is independent. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
+  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. macOS Keychain stores credentials.</p></div></div><div class="settings-grid"><section class="card"><h2>Google accounts</h2><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in Keychain.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in Keychain; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; 7.0 post creation and updates are still unfinished.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your Keychain credentials for a bearer token, also stored in Keychain. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded is independent. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
     SERIES,
   )
     .map(
@@ -308,6 +311,18 @@ function settingsScreen() {
     .join(
       "",
     )}<section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
+}
+function squarespaceButtons() {
+  return `<button data-action="connect-squarespace" ${squarespaceBusy ? "disabled" : ""}>Connect Squarespace</button><button data-action="reconnect-squarespace" ${squarespaceBusy ? "disabled" : ""}>Reconnect</button><button data-action="test-squarespace" ${squarespaceBusy ? "disabled" : ""}>Test connection</button><button data-action="simultaneous-squarespace" ${squarespaceBusy ? "disabled" : ""}>Test simultaneous use</button><button data-action="cancel-squarespace" ${squarespaceBusy && squarespaceBrowser ? "" : "hidden"}>Cancel sign-in</button>`;
+}
+function updateSquarespaceControls() {
+  const card = document.querySelector("#squarespace-settings");
+  if (!card) return;
+  card.querySelector(".button-row")!.innerHTML = squarespaceButtons();
+  card.querySelector("#squarespace-status")!.textContent =
+    squarespaceMessage ||
+    state.settings.accounts.squarespace ||
+    "No verified Squarespace connection";
 }
 function credentialInput(label: string, name: string) {
   return `<form class="credential-form" data-credential="${name}"><label class="field"><span>${label}</span><input type="password" name="credential" autocomplete="off" placeholder="Enter to replace the Keychain value" required></label><div class="button-row"><button type="submit">Save to Keychain</button><button type="button" data-action="forget-credential" data-id="${name}">Forget</button></div><p class="credential-status" data-slot="${name}">Checking Keychain…</p></form>`;
@@ -479,6 +494,45 @@ root.addEventListener("click", async (event) => {
       edit("slugOverride", null);
       await pendingSaves;
       render();
+    } else if (action === "cancel-squarespace") {
+      await invoke("cancel_squarespace");
+      squarespaceMessage = "Cancelling Squarespace sign-in…";
+      updateSquarespaceControls();
+    } else if (
+      [
+        "connect-squarespace",
+        "reconnect-squarespace",
+        "simultaneous-squarespace",
+        "test-squarespace",
+      ].includes(action!)
+    ) {
+      if (squarespaceBusy) return;
+      squarespaceBusy = true;
+      squarespaceBrowser = action !== "test-squarespace";
+      squarespaceMessage =
+        action === "test-squarespace"
+          ? "Testing the saved Squarespace connection…"
+          : "Opening Chrome for simultaneous browser/API verification…";
+      updateSquarespaceControls();
+      try {
+        const message = await invoke<string>(
+          action === "test-squarespace"
+            ? "test_connection"
+            : "connect_squarespace",
+          action === "test-squarespace" ? { platform: "squarespace" } : {},
+        );
+        squarespaceMessage = message;
+        state.settings = await invoke<Settings>("get_settings");
+        SERIES = state.settings.series;
+        notify(message);
+      } catch (error) {
+        squarespaceMessage = String(error);
+        notify(squarespaceMessage);
+      } finally {
+        squarespaceBusy = false;
+        squarespaceBrowser = false;
+        updateSquarespaceControls();
+      }
     } else if (action === "connect" || action === "test") {
       button.setAttribute("disabled", "");
       notify(
@@ -498,6 +552,11 @@ root.addEventListener("click", async (event) => {
     } else if (action === "forget-credential") {
       await invoke("save_credential", { name: id, value: "" });
       await updateCredentialStatus();
+      if (id?.startsWith("squarespace-")) {
+        squarespaceMessage = "Squarespace connection removed from Keychain.";
+        delete state.settings.accounts.squarespace;
+        updateSquarespaceControls();
+      }
       notify("Credential removed from Keychain.");
     } else if (action === "link") await invoke("open_link", { url: id });
     else if (action === "export") {
@@ -606,6 +665,10 @@ async function boot() {
     invoke<Settings>("get_settings"),
   ]);
   SERIES = state.settings.series;
+  await listen<string>("squarespace-auth-progress", ({ payload }) => {
+    squarespaceMessage = payload;
+    updateSquarespaceControls();
+  });
   await listen<string>("episode-changed", () => {
     void refresh(true).catch((error) => notify(String(error)));
   });

@@ -2,7 +2,7 @@
 
 A personal macOS desktop publishing utility built with **Tauri 2, Rust, TypeScript, HTML, and CSS**. One editor and one canonical episode model support the main show, Parsha in Five, and Q&A.
 
-The Rust backend owns SQLite persistence, macOS Keychain credentials, API requests, media streaming, and persistent background jobs. The frontend handles presentation through Tauri commands and events. There is no hosted backend, cloud database, browser extension, or separately installed runtime required by the eventual `.app`. A temporary loopback listener is used only during Google OAuth.
+The Rust backend owns SQLite persistence, macOS Keychain credentials, API requests, media streaming, and persistent background jobs. The frontend handles presentation through Tauri commands and events. There is no hosted backend, cloud database, browser extension, or separately installed runtime required by the eventual `.app`. A temporary loopback listener is used during Google OAuth. The Squarespace connection also uses Chrome’s temporary loopback-only debugging endpoint for its dedicated login profile.
 
 ## Development
 
@@ -14,7 +14,7 @@ rustup component add rustfmt clippy
 npm run tauri -- dev
 ```
 
-Google connections require a **Desktop application** OAuth client with YouTube Data API v3 and Google Drive API enabled. Configure the client ID in Settings and its client secret in Keychain through the app. Authorization opens the system browser, uses PKCE, and stores refresh/access tokens in Keychain. Backblaze keys, Squarespace session credentials, and Torah Anytime credentials are also entered through Settings and stored in Keychain.
+Google connections require a **Desktop application** OAuth client with YouTube Data API v3 and Google Drive API enabled. Configure the client ID in Settings and its client secret in Keychain through the app. Authorization opens the system browser, uses PKCE, and stores refresh/access tokens in Keychain. Backblaze keys and Torah Anytime credentials are entered through Settings and stored in Keychain. Squarespace uses **Connect Squarespace** with installed Chrome and Continue with Google; its cookie/crumb bundle is saved in Keychain only after concurrent browser/API verification and a final backend check. **Test connection**, **Test simultaneous use**, and **Reconnect** are available. Your live account’s simultaneous-use behavior still needs the checks in setup.md.
 
 For step-by-step credential setup, see [setup.md](setup.md).
 
@@ -47,7 +47,7 @@ The hook adds rustup's standard binary directory to PATH for GUI Git clients. Us
 
 Implemented foundations include the Rust episode/series model, shared deterministic formatting, timezone conversion with DST validation, SQLite records, Keychain credential commands, native media selection, persistent deduplicated jobs, bounded retries, recovery markers for uncertain resource creation, and a TypeScript interface migrated from the original browser prototype.
 
-Rust adapters contain streamed B2 uploads, ownership/collision checks, server-side copying, Google desktop OAuth, refresh handling, and resumable YouTube/Drive uploads. This code still needs controlled live integration testing. It must not be treated as a fully verified publishing workflow.
+Rust adapters contain streamed B2 uploads, ownership/collision checks, server-side copying, Google desktop OAuth, refresh handling, resumable YouTube/Drive uploads, and Squarespace browser-session capture/read-only verification. This code still needs controlled live integration testing. It must not be treated as a fully verified publishing workflow.
 
 Torah Anytime now authenticates with Keychain credentials, automatically ingests the shareable Drive video, waits for import completion, and requires **Submit to Torah Anytime** before creating a lecture and calling `/publish`. Submission snapshots, upload/lecture IDs, retry checkpoints, duplicate prevention, and post-authorization change indicators are persisted. Scheduled submissions require matching remote timestamp readback before `/publish`. After `/publish` succeeds, a separate cleanup job permanently deletes the submitted Drive video by ID without moving it to Trash. Cleanup failures can be retried without repeating the lecture submission; local videos, thumbnails, and newer replacement files are retained. No production episodes have been modified; the workflow is tested with mocked HTTP and still needs controlled live verification.
 
@@ -57,8 +57,18 @@ Remaining work includes B2 multipart upload/copy and safe downstream cleanup, au
 
 SQLite is stored in Tauri's application data directory (`~/Library/Application Support/com.rabbiorlofsky.publisher/` on macOS). Media references point to the selected local files; large media is streamed from disk rather than copied into the frontend or loaded entirely into memory. Keep the application running during uploads. Native publication schedules, once verified, must run on the destination after the app closes.
 
-`src-tauri/target/` contains compiled dependencies, test executables, and build caches. `node_modules/` contains frontend development dependencies. Both are gitignored and reproducible; neither is source code to commit. Cargo.lock and package-lock.json are retained for reproducible builds. `src/types/` is generated from Rust types by the Rust tests.
+`src-tauri/target/` contains compiled dependencies, test executables, and build caches. `node_modules/` contains frontend development dependencies. Both are gitignored and reproducible; neither is source code to commit. Cargo.lock and package-lock.json are retained for reproducible builds. `src/types/` is generated from Rust types by the Rust tests. Squarespace browser state stays outside the repository in the private application-data profile; backend session secrets stay in Keychain. The app uses installed Chrome for that connection and does not bundle a browser runtime.
 
 The original browser JavaScript implementation has been removed. npm remains only for the TypeScript build, Tauri CLI, and development checks.
 
 **Never commit or bundle `docs/tatScript.gs`.** It contains private integration material, is gitignored, and is excluded from formatting. Credentials, tokens, and session cookies must stay out of source control and logs. Workspace exports omit Keychain credentials and job upload sessions.
+
+## Optional installed-Chrome checks
+
+On a Mac with Google Chrome installed, run:
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml chrome_smoke -- --ignored --test-threads=1
+```
+
+These use isolated headless profiles and local fixtures, without real Google/Squarespace credentials. The simultaneous check requires Chrome and Rust to issue overlapping HTTP requests. Live account verification must still be performed through Settings; neither cookie capture nor unit-test success alone establishes that your normal browser and CMS can use Squarespace together.

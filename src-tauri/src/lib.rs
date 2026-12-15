@@ -16,6 +16,7 @@ pub struct AppState {
     handle: tauri::AppHandle,
     google_lock: tokio::sync::Mutex<()>,
     torah: integrations::torah_anytime::TorahAnytime,
+    squarespace: integrations::squarespace::Squarespace,
     cancelled: tokio::sync::Mutex<HashSet<String>>,
 }
 #[tauri::command]
@@ -171,6 +172,13 @@ async fn save_credential(
     name: String,
     value: String,
 ) -> Result<()> {
+    if name.starts_with("squarespace-") {
+        state.squarespace.save_credential(&name, &value).await?;
+        let mut settings = state.db.settings()?;
+        settings.accounts.remove("squarespace");
+        state.db.save_settings(&settings)?;
+        return Ok(());
+    }
     if name.starts_with("torah-") {
         return state.torah.save_credential(&name, &value).await;
     }
@@ -191,7 +199,62 @@ async fn connect_google(state: State<'_, Arc<AppState>>, account: String) -> Res
 }
 #[tauri::command]
 async fn test_connection(state: State<'_, Arc<AppState>>, platform: String) -> Result<String> {
-    match platform.as_str(){"torah"=>state.torah.test_connection().await,"youtube"|"drive"=>integrations::google::test(&state,&platform).await.map_err(|e|e.message),"backblaze"=>{integrations::backblaze::test(&state,&state.db.settings()?.series["main"].bucket).await.map_err(|e|e.message)?;Ok("Backblaze authorization verified".into())},_=>Err("This integration requires authenticated endpoint verification before connection testing".into())}
+    match platform.as_str() {
+        "squarespace" => {
+            let result = state.squarespace.test_connection().await;
+            record_squarespace_status(&state, &result)?;
+            result
+        }
+        "torah" => state.torah.test_connection().await,
+        "youtube" | "drive" => integrations::google::test(&state, &platform)
+            .await
+            .map_err(|e| e.message),
+        "backblaze" => {
+            integrations::backblaze::test(&state, &state.db.settings()?.series["main"].bucket)
+                .await
+                .map_err(|e| e.message)?;
+            Ok("Backblaze authorization verified".into())
+        }
+        _ => Err("Unknown publishing connection".into()),
+    }
+}
+fn record_squarespace_status(state: &AppState, result: &Result<String>) -> Result<()> {
+    let mut settings = state.db.settings()?;
+    let message = if result.is_ok() {
+        format!(
+            "Last verified {} — simultaneous browser/API check passed.",
+            chrono::Utc::now().to_rfc3339()
+        )
+    } else {
+        format!(
+            "Last connection check failed at {}. Test again or reconnect.",
+            chrono::Utc::now().to_rfc3339()
+        )
+    };
+    settings.accounts.insert("squarespace".into(), message);
+    state.db.save_settings(&settings)
+}
+#[tauri::command]
+async fn connect_squarespace(state: State<'_, Arc<AppState>>) -> Result<String> {
+    let profile = state
+        .handle
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Cannot locate the app's Squarespace profile")?
+        .join("squarespace-chrome");
+    let handle = state.handle.clone();
+    let result = state
+        .squarespace
+        .connect(&profile, move |message| {
+            let _ = handle.emit("squarespace-auth-progress", message);
+        })
+        .await;
+    record_squarespace_status(&state, &result)?;
+    result
+}
+#[tauri::command]
+fn cancel_squarespace(state: State<'_, Arc<AppState>>) {
+    state.squarespace.cancel_connect();
 }
 #[tauri::command]
 fn submit_torah(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeView> {
@@ -277,6 +340,10 @@ pub fn run() {
                     http.clone(),
                     Arc::new(auth::Keychain),
                 ),
+                squarespace: integrations::squarespace::Squarespace::new(
+                    http.clone(),
+                    Arc::new(auth::Keychain),
+                ),
                 http,
                 handle: app.handle().clone(),
                 google_lock: tokio::sync::Mutex::new(()),
@@ -296,6 +363,8 @@ pub fn run() {
             credential_status,
             save_credential,
             connect_google,
+            connect_squarespace,
+            cancel_squarespace,
             test_connection,
             retry_operation,
             submit_torah,

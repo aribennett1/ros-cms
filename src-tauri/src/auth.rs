@@ -6,6 +6,7 @@ const ALLOWED: &[&str] = &[
     "google-client-secret",
     "google-youtube",
     "google-drive",
+    "squarespace-auth",
     "squarespace-session",
     "squarespace-crumb",
     "torah-email",

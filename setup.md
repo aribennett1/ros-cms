@@ -64,20 +64,35 @@ Do not recreate these buckets or change existing production permissions just to 
 
 Reference: [Create and manage Backblaze application keys](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys).
 
-## 3. Squarespace 7.0 — credentials can be stored; publishing is not implemented
+## 3. Squarespace 7.0 — browser connection and read-only verification
 
-Squarespace authentication is separate from YouTube/Drive, even if you use the same Google account to sign in to the website. Google API tokens cannot be reused as Squarespace editor session cookies.
+Keep using **Continue with Google** for your Squarespace account. This is separate from the YouTube/Drive OAuth connection: those Google API tokens cannot authenticate the Squarespace editor. No Squarespace password or Gmail password is entered into this app.
 
-The current design uses your existing Squarespace editor session and its CSRF crumb. These Settings fields only store credentials; they do not yet provide a working Squarespace publishing connection. You can defer this section until authenticated 7.0 endpoint investigation is ready.
+1. Install **Google Chrome** in `/Applications` or your user's `Applications` folder. The app uses installed Chrome; it does not bundle Chromium or a Node runtime.
+2. In Settings → **Squarespace 7.0**, click **Connect Squarespace**. The app opens a separate Chrome profile at `~/Library/Application Support/com.rabbiorlofsky.publisher/squarespace-chrome/`. It does not read or automate your personal Chrome profile.
+3. In that window, finish Squarespace sign-in using **Continue with Google**, including any Google verification/2FA. Choose the account that can edit `rabbiorlofsky.squarespace.com`. Finish within five minutes, or cancel and reconnect.
+4. The app captures applicable Squarespace cookies (including HttpOnly cookies) and the CSRF crumb. **Cookie presence is not sufficient:** it concurrently requests the site's private collections endpoint from Chrome and from Rust. Both requests must succeed. It then captures the latest site cookies, closes the dedicated Chrome window to stop further browser-side rotation, and runs a final Rust connection check.
+5. Only after all those checks pass is the session saved in macOS Keychain and the connection marked verified. Watch the status beside the controls; a login page, HTTP 401/403, incomplete session, or failed simultaneous-use check does not count as a connection.
+6. Click **Test connection** to check the saved session with a real read-only API request. It refreshes a stale CSRF crumb once when possible and persists rotated Squarespace cookies. It never creates or modifies a post.
+7. Click **Test simultaneous use** to reopen the dedicated Chrome profile and rerun the overlapping browser/API checks. **Reconnect** uses the same verified capture flow when the session expires. **Cancel sign-in** stops capture without overwriting the previously stored session; that older session may itself be expired.
 
-For that investigation:
+### Check your regular browser at the same time
 
-1. Open [the site's Squarespace editor](https://rabbiorlofsky.squarespace.com/config/pages) in your normal browser and sign in. **Continue with Google** is fine if that is how your Squarespace account is configured.
-2. Open browser developer tools → **Network**, then reload the editor. Select an authenticated request to the same `rabbiorlofsky.squarespace.com` origin, such as an editor collection request.
-3. In its request headers, locate the **Cookie** header. Copy just its value into the app's **Session cookie header** field and click **Save to Keychain**. The value is a header string such as `name=value; other=value`, not an exported cookie JSON file. Treat the entire value as a credential.
-4. If the captured editor request includes **x-csrf-token**, copy that header's value into **CSRF crumb** and save it to Keychain. If it is absent, leave the crumb unconfigured until the authenticated workflow establishes the correct source. Do not invent a token or assume the Google access token belongs here.
+Keep the Squarespace editor open in your regular Chrome window while you connect or run **Test simultaneous use**. Reload it and verify that you can still access the editor, then click **Test connection** in the app again. If either session fails, do not treat simultaneous use as confirmed; reconnect and report which side failed. The automatic overlap check covers the dedicated login browser and Rust requests. The app deliberately cannot inspect or certify your personal Chrome profile.
 
-Do not paste a complete Copy as cURL command, cookie export, or network capture into Git or this document. There is no automatic browser-cookie import yet. Sessions expire and may need replacement; Keychain storage does not make a session permanent. Existing post templates, sponsorship locations, podcast fields, and native schedules still need verification against unpublished test drafts.
+Local tests include actual installed Chrome reading HttpOnly fixture cookies and overlapping localhost browser/API requests, plus mocked cookie-rotation and failed-overlap cases. These do not prove that your live Google/Squarespace account accepts simultaneous use. That remains unverified until the account-specific checks above pass. Squarespace session expiry/rotation is still controlled by Squarespace; this is not a renewable Google OAuth grant for blog editing.
+
+### Storage, disconnecting, and troubleshooting
+
+The backend stores its Squarespace cookie/crumb bundle under the `squarespace-auth` Keychain entry. It never returns cookies to frontend JavaScript or writes a plaintext cookie export. The dedicated browser profile is restricted to your OS user; Chrome maintains its own browser login data there, including any Google session you establish. Only cookies applicable to the configured Squarespace site are captured by the app. The normal Chrome profile and Gmail credentials are not read.
+
+**Forget saved connection** clears the Squarespace Keychain entries and app verification status. It does not sign out Google or erase Chrome's dedicated profile. A later Connect may reuse the browser's remembered sign-in. Session errors use Reconnect; network/rate-limit errors use Test connection again later. Closing the dedicated window or cancelling leaves authentication incomplete.
+
+The **Manual session fallback** section retains the old cookie-header/CSRF inputs for troubleshooting. Manual values cannot bypass the simultaneous-use requirement. To obtain them, inspect an authenticated request in your normal browser's developer tools and copy only the Cookie header value and `x-csrf-token` value into their respective Keychain inputs. Never paste a full cURL command or network capture into Git. Automatic connection is the preferred path.
+
+**Scope:** the Test button verifies authenticated collection reads and CSRF availability. Squarespace 7.0 template duplication, podcast/audio fields, content writes, and native scheduling remain unfinished and require separate unpublished-draft verification. Successful authentication does not claim those operations work.
+
+Research and existing solutions: [squarespace-mcp's interactive Chrome session capture](https://github.com/timncox/squarespace-mcp), [its operational notes on per-site sessions and rotation](https://github.com/timncox/squarespace-mcp/blob/main/CLAUDE.md), and [Chrome's dedicated-profile requirement for debugging](https://developer.chrome.com/blog/remote-debugging-port). The app adapts the session-capture pattern through Rust CDP rather than using MCP/Playwright/Node at runtime.
 
 ## 4. Torah Anytime — automatic ingestion and explicit submission
 
