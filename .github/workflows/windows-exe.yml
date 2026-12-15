@@ -23,6 +23,17 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - name: Generate Windows resource icon if missing
+        shell: pwsh
+        run: |
+          $icon = 'src-tauri/icons/icon.ico'
+          if (-not (Test-Path $icon)) {
+            New-Item -ItemType Directory -Force (Split-Path $icon) | Out-Null
+            Add-Type -AssemblyName System.Drawing
+            $stream = [System.IO.File]::Create((Join-Path (Get-Location) $icon))
+            try { [System.Drawing.SystemIcons]::Application.Save($stream) }
+            finally { $stream.Dispose() }
+          }
       - name: Build standalone executable
         run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle
       - uses: actions/upload-artifact@v4
