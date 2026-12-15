@@ -24,7 +24,7 @@ async function desktopFixture(page, ready = true) {
             templateId: "",
             playlistId: "",
             driveFolder: "",
-            torahConfig: '{"speaker":44,"category":5}',
+            torahConfig: '{"speaker":44,"category":102}',
             sponsorship: id === "main",
             enabled: ["torah"],
           },
@@ -102,6 +102,8 @@ async function desktopFixture(page, ready = true) {
           },
           invoke: async (command, args) => {
             calls.push(command);
+            if (command === "credential_storage_status")
+              return { encryptedFile: true, locked: false };
             let result;
             if (command === "plugin:event|listen") {
               listeners[args.event] = args.handler;

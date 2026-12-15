@@ -1,8 +1,13 @@
 import { test, expect } from "@playwright/test";
-async function fixture(page, encryptedFile = true) {
+async function fixture(
+  page,
+  encryptedFile = true,
+  initiallyLocked = encryptedFile,
+  requireConnection = false,
+) {
   await page.addInitScript(
-    ({ encryptedFile }) => {
-      const storage = { encryptedFile, locked: encryptedFile };
+    ({ encryptedFile, initiallyLocked, requireConnection }) => {
+      const storage = { encryptedFile, locked: initiallyLocked };
       const calls = [];
       const series = Object.fromEntries(
         ["main", "parsha", "qa"].map((id) => [
@@ -49,9 +54,9 @@ async function fixture(page, encryptedFile = true) {
           recordedTime: "",
           publishAt: null,
           sponsorship: "Sponsor",
+          showNotes: "Video-only notes",
           torahCategory: null,
           torahSubcategory: null,
-          showNotes: "Video-only notes",
           descriptionOverride: null,
           slugOverride: null,
           createdAt: "2026-12-15T00:00:00Z",
@@ -73,6 +78,25 @@ async function fixture(page, encryptedFile = true) {
             youtubeUrl: "",
             scheduleError: null,
           },
+          squarespace: {
+            collectionId: "111111111111111111111111",
+            templateId: "",
+            title: "Local fixture (Ep. 1)",
+            videoId: "bbbbbbbbbbb",
+            audioUrl: "https://media.example.invalid/current.mp3",
+            audioTitle: "Local fixture (Ep. 1)",
+            fileSize: "1234567",
+            podcastSummary: "Sponsor and videographer",
+            podcastNotes: "Sponsor and videographer",
+            episodeNumber: 1,
+            contentSponsorship: "Sponsor",
+            excerpt: "Sponsor",
+            slug: "1",
+            thumbnailName: "fixture.png",
+            publishAt: "2026-12-20T18:00:00Z",
+            preserve: ["Preserve the footer"],
+            blockers: [],
+          },
           torah: {
             ready: false,
             reasons: ["Not ready"],
@@ -82,27 +106,70 @@ async function fixture(page, encryptedFile = true) {
           },
         },
       ];
+      if (requireConnection)
+        episodes[0].operations.squarespace = {
+          status: "Authentication required",
+          message: "Verify connection",
+          progress: 0,
+        };
       let callbackId = 0;
+      let resolveDraft;
+      let delayConnection = false;
+      let resolveConnection;
       Object.assign(window, {
         isTauri: true,
         __workspaceCalls: calls,
+        __requireSquarespaceConnection: () => {
+          delayConnection = true;
+          episodes[0].operations["squarespace"] = {
+            status: "Authentication required",
+            message: "Pass Squarespace simultaneous-use verification first.",
+            progress: 0,
+          };
+        },
+        __finishSquarespaceConnection: () =>
+          resolveConnection("Simultaneous-use verification passed"),
+        __finishDraft: () => {
+          episodes[0].operations["squarespace"] = {
+            status: "Scheduled",
+            message: "Verified scheduled state and timestamp",
+            progress: 100,
+          };
+          resolveDraft(structuredClone(episodes[0]));
+        },
         __TAURI_INTERNALS__: {
           transformCallback: () => ++callbackId,
           invoke: async (command, args) => {
             calls.push({ command, args });
             if (command === "plugin:event|listen") return callbackId;
+            if (command === "get_settings") return structuredClone(settings);
+            if (command === "list_episodes") return structuredClone(episodes);
+            if (command === "credential_storage_status") return { ...storage };
             if (command === "save_settings") {
               Object.assign(settings, structuredClone(args.settings));
               return;
             }
-            if (command === "get_settings") return structuredClone(settings);
-            if (command === "list_episodes") return structuredClone(episodes);
-            if (command === "credential_storage_status") return { ...storage };
+            if (command === "update_episode") {
+              Object.assign(episodes[0], args.patch);
+              return structuredClone(episodes[0]);
+            }
+            if (command === "ensure_squarespace_connection")
+              return delayConnection
+                ? new Promise((resolve) => {
+                    resolveConnection = resolve;
+                  })
+                : "Simultaneous-use verification passed";
+            if (command === "retry_operation") return;
             if (command === "credential_status") return ["torah-password"];
             if (
               command === "unlock_credential_vault" ||
               command === "create_credential_vault"
             ) {
+              if (
+                command === "unlock_credential_vault" &&
+                args.password !== "fixture master password"
+              )
+                throw new Error("Incorrect vault password");
               storage.encryptedFile = true;
               storage.locked = false;
               return;
@@ -111,6 +178,10 @@ async function fixture(page, encryptedFile = true) {
               storage.locked = true;
               return;
             }
+            if (command === "save_squarespace_draft")
+              return new Promise((resolve) => {
+                resolveDraft = resolve;
+              });
             if (command === "remove_episode_local") {
               episodes.splice(0);
               return;
@@ -120,7 +191,7 @@ async function fixture(page, encryptedFile = true) {
         },
       });
     },
-    { encryptedFile },
+    { encryptedFile, initiallyLocked, requireConnection },
   );
   await page.goto("/");
 }
@@ -128,14 +199,20 @@ test("vault unlock happens once and password inputs do not survive the operation
   page,
 }) => {
   await fixture(page);
+  const dialog = page.getByRole("dialog", {
+    name: "Unlock credentials",
+    exact: true,
+  });
+  await expect(dialog).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Credential vault locked" }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+    dialog.getByLabel("Vault password", { exact: true }),
+  ).toBeFocused();
   await page
     .getByLabel("Vault password", { exact: true })
     .fill("fixture master password");
   await page.getByRole("button", { name: "Unlock vault", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(
     page.getByText("Encrypted file unlocked for this app session.", {
       exact: false,
@@ -210,6 +287,40 @@ test("vault creation does not request OS credential access", async ({
   expect(call.args).toEqual({ password: "fixture master password" });
 });
 
+test("Squarespace scheduling requires an explicit click, prevents double-clicks, and confirms success after readback", async ({
+  page,
+}) => {
+  await fixture(page, false);
+  await page.getByText("Local fixture", { exact: true }).click();
+  const save = page.getByRole("button", {
+    name: "Schedule main episode on Squarespace",
+  });
+  await expect(save).toBeEnabled();
+  expect(
+    await page.evaluate(
+      () =>
+        window["__workspaceCalls"].filter(
+          (c) => c.command === "save_squarespace_draft",
+        ).length,
+    ),
+  ).toBe(0);
+  await expect(page.locator("#squarespace-plan")).toContainText(
+    "schedules publication at the selected date and time",
+  );
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () =>
+        window["__workspaceCalls"].filter(
+          (c) => c.command === "save_squarespace_draft",
+        ).length,
+    ),
+  ).toBe(1);
+  await page.evaluate(() => window["__finishDraft"]());
+  await expect(page.locator("#operations")).toContainText("Scheduled");
+});
+
 test("Torah Anytime topic changes clear stale subtopics and can return to series defaults", async ({
   page,
 }) => {
@@ -273,4 +384,66 @@ test("Torah Anytime default selectors preserve unrelated configuration and clear
       '#torah-defaults-main input[data-torah-default-field="speaker"]',
     ),
   ).toHaveValue("44");
+});
+
+test("startup unlock errors stay in the dialog and offline work leaves credentials locked", async ({
+  page,
+}) => {
+  await fixture(page);
+  const dialog = page.getByRole("dialog", {
+    name: "Unlock credentials",
+    exact: true,
+  });
+  await dialog
+    .getByLabel("Vault password", { exact: true })
+    .fill("wrong password");
+  await dialog
+    .getByRole("button", { name: "Unlock vault", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Incorrect vault password",
+  );
+  await expect(
+    dialog.getByLabel("Vault password", { exact: true }),
+  ).toHaveValue("");
+  await dialog
+    .getByRole("button", { name: "Work offline", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Credential vault locked", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Unlock credentials", exact: true })
+    .click();
+  await expect(dialog).toBeVisible();
+});
+test("Squarespace retry repairs verification before resuming the saved operation", async ({
+  page,
+}) => {
+  await fixture(page, false, false, true);
+  await page.evaluate(() => window["__requireSquarespaceConnection"]());
+  await page.getByText("Local fixture", { exact: true }).click();
+  const retry = page.getByRole("button", {
+    name: "Verify connection & retry",
+    exact: true,
+  });
+  await retry.click();
+  await expect(retry).toBeDisabled();
+  const count = () =>
+    page.evaluate(
+      () =>
+        window["__workspaceCalls"].filter(
+          (v) => v.command === "retry_operation",
+        ).length,
+    );
+  expect(await count()).toBe(0);
+  await page.evaluate(() => window["__finishSquarespaceConnection"]());
+  await expect.poll(count).toBe(1);
+  const commands = await page.evaluate(() =>
+    window["__workspaceCalls"].map((v) => v.command),
+  );
+  expect(commands.indexOf("ensure_squarespace_connection")).toBeLessThan(
+    commands.indexOf("retry_operation"),
+  );
 });

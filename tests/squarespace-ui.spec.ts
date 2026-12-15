@@ -61,6 +61,8 @@ async function fixture(page) {
             listeners[args.event] = args.handler;
             return callbackId;
           }
+          if (command === "credential_storage_status")
+            return { encryptedFile: true, locked: false };
           if (command === "list_episodes") return [];
           if (command === "get_settings")
             return JSON.parse(JSON.stringify(settings));

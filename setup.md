@@ -10,7 +10,7 @@ The encrypted file is `~/Library/Application Support/com.rabbiorlofsky.publisher
 
 Credentials and refreshed tokens use only the encrypted file, with no OS credential-store fallback when locked. Reopen the app and unlock once in Settings; background work pauses until unlocked. **Lock credentials** is available after active queued work finishes. On exit the in-memory key is discarded. Password loss cannot be recovered: keep a secure backup of the encrypted file and remember its password. Workspace exports exclude both this file and credentials. Chrome's dedicated Squarespace profile maintains its own browser-session data separately; locking the vault does not log out Chrome.
 
-Squarespace editorial rules and all three collection IDs are recorded in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). The editor provides a duplication-plan preview and read-only template inspection; remote duplication/save is still unfinished.
+Squarespace editorial rules and all three collection IDs are recorded in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). The main-show editor offers **Schedule main episode on Squarespace**, with explicit queued duplication, image replacement, and scheduled state/time readback. The HAR-based implementation still needs live verification. Other-series writes remain unfinished.
 
 ## Service configuration
 
@@ -112,7 +112,7 @@ The backend stores its Squarespace cookie/crumb bundle under the `squarespace-au
 
 The **Manual session fallback** section retains the old cookie-header/CSRF inputs for troubleshooting. Manual values cannot bypass the simultaneous-use requirement. To obtain them, inspect an authenticated request in your normal browser's developer tools and copy only the Cookie header value and `x-csrf-token` value into their respective credential inputs. Never paste a full cURL command or network capture into Git. Automatic connection is the preferred path.
 
-**Scope:** the Test button verifies authenticated collection reads and CSRF availability. Squarespace 7.0 template duplication, podcast/audio fields, content writes, and native scheduling remain unfinished and require separate unpublished-draft verification. Successful authentication does not claim those operations work.
+**Scope:** the Test button verifies authenticated collection reads and CSRF availability. **Schedule main episode on Squarespace** uses the recorded copy/image/save requests and preserves the existing footer. It saves state Scheduled with the selected future publication time and verifies both on readback. First test with a clearly named draft and inspect it in Squarespace. Live response shapes/readback still need verification because the supplied HAR omits response bodies. Parsha/Q&A writes remain unfinished. Successful authentication alone does not verify post writes.
 
 Research and existing solutions: [squarespace-mcp's interactive Chrome session capture](https://github.com/timncox/squarespace-mcp), [its operational notes on per-site sessions and rotation](https://github.com/timncox/squarespace-mcp/blob/main/CLAUDE.md), and [Chrome's dedicated-profile requirement for debugging](https://developer.chrome.com/blog/remote-debugging-port). The app adapts the session-capture pattern through Rust CDP rather than using MCP/Playwright/Node at runtime.
 

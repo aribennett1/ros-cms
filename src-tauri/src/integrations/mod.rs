@@ -2,6 +2,7 @@ pub mod backblaze;
 pub mod google;
 pub mod squarespace;
 mod squarespace_browser;
+mod squarespace_content;
 pub mod squarespace_plan;
 pub mod torah_anytime;
 pub mod torah_workflow;

@@ -297,7 +297,7 @@ fn require_video_channel(video: &Value, channel: &str) -> Outcome<()> {
     }
     Ok(())
 }
-async fn youtube_video_access(state: &AppState, id: &str) -> Outcome<()> {
+pub(crate) async fn youtube_video_access(state: &AppState, id: &str) -> Outcome<()> {
     let (access, channel) = youtube_access(state).await?;
     let response = super::response(
         state

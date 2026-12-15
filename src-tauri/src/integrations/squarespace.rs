@@ -1,4 +1,6 @@
 //! Session authentication for the existing 7.0 site. Only read-only verification is implemented here.
+#[path = "squarespace_draft.rs"]
+mod draft;
 use super::squarespace_browser::Browser;
 use crate::{auth::CredentialStore, domain::Result};
 use chrono::Utc;
@@ -89,6 +91,69 @@ impl Squarespace {
         self.vault.write(SLOT, "")?;
         self.vault.write(name, value)
     }
+    pub async fn ensure_connection(
+        &self,
+        profile: &Path,
+        progress: impl Fn(&str),
+    ) -> Result<String> {
+        let saved_is_verified = self.saved().is_ok_and(|s| s.simultaneous_verified);
+        if saved_is_verified {
+            if let Ok(message) = self.test_connection().await {
+                return Ok(message);
+            }
+        }
+        progress("Checking simultaneous Squarespace browser/app access with the saved session…");
+        if let Ok(message) = self.verify_saved_in_browser(profile, &progress).await {
+            return Ok(message);
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("Squarespace connection check cancelled.".into());
+        }
+        progress("The saved session needs sign-in. Opening the Squarespace login window…");
+        self.connect(profile, progress).await
+    }
+    async fn verify_saved_in_browser(
+        &self,
+        profile: &Path,
+        progress: &impl Fn(&str),
+    ) -> Result<String> {
+        let _guard = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another Squarespace operation is running")?;
+        self.cancel.store(false, Ordering::SeqCst);
+        let mut saved = self.saved()?;
+        self.verify(&mut saved).await?;
+        let mut browser = Browser::launch(profile, false).await?;
+        let result=async {
+            let page=browser.page("about:blank").await?;
+            let cookies:Vec<Value>=saved.cookies.iter().filter(|c|cookie_allowed(c,COLLECTIONS)).map(|c| {
+                let mut value=json!({"name":c.name,"value":c.value,"domain":c.domain,"path":c.path,"secure":c.secure,"httpOnly":c.http_only});
+                if c.expires>0. { value["expires"]=json!(c.expires); }
+                value
+            }).collect();
+            browser.call("Network.setCookies",json!({"cookies":cookies}),Some(&page)).await?;
+            self.capture_for(&mut browser,progress,Duration::from_secs(20)).await
+        }.await;
+        browser.close().await?;
+        let mut session = result?;
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("Squarespace connection check cancelled.".into());
+        }
+        let count = self.verify(&mut session).await?;
+        self.persist(&session)?;
+        progress(
+            "Squarespace simultaneous-use verification passed. The saved operation can continue.",
+        );
+        Ok(verified_message(count, &session))
+    }
+    pub fn require_verified_session(&self) -> Result<()> {
+        let session = self.saved()?;
+        if !session.simultaneous_verified || !session.has_member() {
+            return Err("Connect Squarespace to verify browser/app access before saving. No operation was queued.".into());
+        }
+        Ok(())
+    }
     pub async fn connect(&self, profile: &Path, progress: impl Fn(&str)) -> Result<String> {
         let _guard = self
             .operation
@@ -99,7 +164,9 @@ impl Squarespace {
         Browser::interactive_login(profile, &self.cancel).await?;
         progress("Reopening the signed-in profile to verify simultaneous browser/API access…");
         let mut browser = Browser::launch(profile, false).await?;
-        let result = self.capture(&mut browser, &progress).await;
+        let result = self
+            .capture_for(&mut browser, &progress, Duration::from_secs(300))
+            .await;
         // Stop browser use of the copied session: it can rotate and invalidate the backend copy.
         browser.close().await?;
         let mut session = result?;
@@ -119,7 +186,12 @@ impl Squarespace {
         progress("Squarespace simultaneous-use and read-only API checks passed. Session saved in credential storage.");
         Ok(verified_message(count, &session))
     }
-    async fn capture(&self, browser: &mut Browser, progress: &impl Fn(&str)) -> Result<Session> {
+    async fn capture_for(
+        &self,
+        browser: &mut Browser,
+        progress: &impl Fn(&str),
+        timeout: Duration,
+    ) -> Result<Session> {
         let version = browser.call("Browser.getVersion", json!({}), None).await?;
         let ua = version["userAgent"]
             .as_str()
@@ -127,7 +199,7 @@ impl Squarespace {
             .to_string();
         let page = browser.page(&format!("{SITE}/config/pages")).await?;
         progress("Checking the saved browser sign-in. If Google sign-in is requested again, cancel and reconnect to sign in before verification.");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut next_probe = tokio::time::Instant::now();
         let mut last_failure = None;
         while tokio::time::Instant::now() < deadline {
@@ -185,7 +257,7 @@ impl Squarespace {
             }
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
-        Err(last_failure.unwrap_or_else(||"Squarespace sign-in timed out after five minutes. Reconnect and finish Google sign-in in the dedicated Chrome window.".into()))
+        Err(last_failure.unwrap_or_else(||"Squarespace verification timed out. Reconnect and finish sign-in in the dedicated Chrome window.".into()))
     }
     /// Inspect existing content only. Never duplicates, saves, or publishes a post.
     pub async fn inspect_template(&self, collection: &str, template: &str) -> Result<Value> {
@@ -203,45 +275,11 @@ impl Squarespace {
             return Err("Connect Squarespace and pass simultaneous-use verification first".into());
         }
         self.verify(&mut session).await?;
-        let path = format!("/api/content-collections/{collection}/content-items?limit=50");
-        let response = self.get(&path, &session).await?;
-        apply_cookies(&mut session, &response);
-        if !response.status().is_success() {
-            return Err("Squarespace rejected template inspection. No post was changed.".into());
-        }
-        let value: Value = response
-            .json()
+        let full = self
+            .source_post(collection, template, &mut session)
             .await
-            .map_err(|_| "Squarespace returned an unexpected template list")?;
-        let items = value
-            .as_array()
-            .or_else(|| value["items"].as_array())
-            .or_else(|| value["results"].as_array())
-            .ok_or("Squarespace returned no inspectable post list")?;
-        let selected = if template.is_empty() {
-            items.iter().filter(|v| valid_item_id(v["id"].as_str().unwrap_or("")) && v["addedOn"].as_i64().is_some())
-                .max_by_key(|v| v["addedOn"].as_i64().unwrap_or_default())
-        } else { items.iter().find(|v| v["id"].as_str() == Some(template)) }
-            .ok_or("No matching dated template was found among the latest 50 posts. Check the template ID or choose a recent post.")?;
-        let id = selected["id"].as_str().ok_or("Template ID is missing")?;
-        let response = self
-            .get(
-                &format!("/api/content/blogs/{collection}/text-posts/{id}"),
-                &session,
-            )
-            .await?;
-        apply_cookies(&mut session, &response);
-        if !response.status().is_success() {
-            return Err("The site's full post read endpoint is not verified yet. No duplicate or save was attempted.".into());
-        }
-        let full: Value = response
-            .json()
-            .await
-            .map_err(|_| "Squarespace returned an unexpected post body")?;
-        let full = full.get("item").unwrap_or(&full);
-        if full["id"].as_str() != Some(id) || full.get("body").is_none() {
-            return Err("Full template fields were not returned in the expected shape. No duplicate or save was attempted.".into());
-        }
+            .map_err(|e| e.message)?;
+        let id = full["id"].as_str().ok_or("Template ID is missing")?;
         self.persist(&session)?;
         Ok(json!({"collectionId": collection, "itemId": id, "post": full}))
     }
@@ -742,10 +780,10 @@ mod tests {
         let (mut a, _) = adapter();
         a.persist(&session()).unwrap();
         let (url, server) = server(vec![ok(), Reply {
-            path: "/api/content-collections/5bbbdc809140b782d10ee6ca/content-items?limit=50", status:200,headers:vec![],
-            body:r#"{"items":[{"id":"111111111111111111111111","addedOn":10},{"id":"222222222222222222222222","addedOn":20}]}"#,
+            path: "/api/content/blogs/5bbbdc809140b782d10ee6ca/posts?limit=20&fields=addedOn,publishOn,title,id,workflowState", status:200,headers:vec![],
+            body:r#"{"items":[{"id":"111111111111111111111111","addedOn":10,"workflowState":1},{"id":"222222222222222222222222","addedOn":20,"workflowState":1}]}"#,
         }, Reply { path:"/api/content/blogs/5bbbdc809140b782d10ee6ca/text-posts/222222222222222222222222",status:200,headers:vec![],
-            body:r#"{"id":"222222222222222222222222","title":"Latest","body":{"html":"preserved footer"},"excerpt":{"html":"preserved excerpt"}}"#,
+            body:r#"{"id":"222222222222222222222222","title":"Latest","collectionId":"5bbbdc809140b782d10ee6ca","body":{"html":"preserved footer"},"excerpt":{"html":"preserved excerpt"}}"#,
         }]).await;
         a.api = url;
         let result = a
@@ -816,6 +854,18 @@ mod tests {
             .to_lowercase()
             .contains("cookie: member-session=fixture-member; crumb=fixture-crumb"));
         assert!(vault.read(SLOT).unwrap().is_some());
+    }
+    #[tokio::test]
+    async fn verified_session_is_reused_without_launching_a_browser() {
+        let (mut a, _) = adapter();
+        a.persist(&session()).unwrap();
+        let (api, server) = server(vec![ok()]).await;
+        a.api = api;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("must-not-launch");
+        a.ensure_connection(&profile, |_| {}).await.unwrap();
+        assert!(!profile.exists());
+        assert_eq!(server.await.unwrap().len(), 1);
     }
     #[tokio::test]
     async fn cookie_presence_or_login_html_cannot_mark_connection_verified() {

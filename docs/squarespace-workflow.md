@@ -8,7 +8,7 @@ Site: `https://rabbiorlofsky.squarespace.com`. Continue using an existing post a
 | Parsha in Five          | `6532427c1e4e165c21ce126b` |
 | Q&A                     | `6907ad7a8018e44e0f4eacda` |
 
-Start in Website → Pages → collection. Open the most recent appropriate episode, Edit → Duplicate. An optional template ID in Settings selects a specific source; otherwise use a recent existing post. The current read-only inspector chooses the newest `addedOn` among the latest 50 returned records. It never makes a duplicate or a remote change.
+Start in Website → Pages → collection. Open the most recent appropriate episode, Edit → Duplicate. An optional template ID in Settings selects a specific source; otherwise use a recent existing post. The read-only inspector chooses the latest published post by `publishOn` (falling back to `addedOn`) among the latest 20 returned records. A configured template ID is read directly. It never makes a duplicate or a remote change.
 
 ## Fields to change and preserve
 
@@ -92,8 +92,25 @@ Composed and Performed by Lenny Solomon
 
 Learn more at <https://rabbiorlofsky.com/music>
 
-## Implementation status
+## Main-show HAR mapping and implementation
 
-The CMS now has the collection defaults, independent text fields, a per-episode field/preservation preview, and **Inspect current Squarespace template**. Inspection uses authenticated GET requests and saves the existing full post locally in SQLite's `squarespace_templates` table, without cookies or tokens. It requires the verified Squarespace session and may still fail if this site's private read endpoint differs. Latest-template selection and field shapes need live verification on this site.
+The supplied main-episode HAR confirms these requests:
 
-Actual Squarespace duplication, iframe/audio-block mutation, thumbnail replacement, post save, and native scheduling remain unfinished. The app explicitly labels them as unimplemented. Inspection is the next step toward mapping the site's real payloads; neither preview success nor successful sign-in means a draft has been created.
+| Action                                     | Request                                                                                                                                                                                                                            |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read original/duplicate                    | `GET /api/content/blogs/{collection}/text-posts/{itemId}`                                                                                                                                                                          |
+| Duplicate as draft                         | `POST /api/content/copy/item?sourceId={sourceId}&copyWorkflowState=4` with `{}`                                                                                                                                                    |
+| Remove duplicate's prior image association | `DELETE /api/content/blogs/{collection}/text-posts/{duplicateId}/main-image` with `crumb` and `itemId` query parameters                                                                                                            |
+| Upload replacement image                   | `POST` to that `main-image` endpoint, with a CSRF crumb and multipart fields `process`, `contentType`, `isWordpressXmlFile`, `recordType`, `collectionId`, `replaceItemId`, `imageDestination`, `fileName`, `fileSize`, `Filedata` |
+| Save edited draft                          | `PUT /api/content/blogs/{collection}/text-posts/{duplicateId}` with the edited post JSON and `workflowState: 4`                                                                                                                    |
+| List source posts                          | `GET /api/content/blogs/{collection}/posts`                                                                                                                                                                                        |
+
+The captured body has a `body.layout.rows[].columns[].blocks[]` layout. The YouTube iframe is `website.components.embed.value.html`. The audio block is `website.components.audio.value`, with `audioAssetExternalUrl`, `audioAssetLength`, `title`, `iTunesTitle`, `iTunesEpisode`, `iTunesSummary`, and the rich-text `iTunesEpisodeNote`. Main-show sponsorship and the complete footer are **separate text blocks**. The mapper replaces the block immediately before the recognizable footer and preserves the footer block exactly. Unknown fields, artist, author, subtitle, design/transforms, categories, tags, and unedited blocks are preserved.
+
+The main editor now offers **Schedule main episode on Squarespace**. This is an explicit queued operation; selecting media and editing fields do not create Squarespace posts automatically. It checks YouTube ownership, validates the template layout, copies once, persists the duplicate ID, replaces the duplicate's image, re-reads its current image metadata, and saves the mapped post. Refetching image metadata avoids copying the old cover URL back over the newly uploaded image. Success requires readback of scheduled state `2`, exact `publishOn` milliseconds, fields, body layout, and image metadata. The original source post is never the update target. Repeated clicks while pending/running are rejected; known duplicate/image checkpoints are reused after later failures. An uncertain copy response is held for remote review instead of automatically copying again.
+
+The supplied export contains request bodies but **no response body text**. Response shapes and full live behavior therefore remain unverified. The implementation accepts only a clearly identified new duplicate, a full matching post, and matching readback; unexpected responses stop with the saved checkpoints. A synthetic fixture preserves the recorded block schema while replacing account/content IDs, URLs, and text. Tests use only local HTTP fixtures; no production draft was created or changed during development.
+
+The additional scheduled-save recording confirms `workflowState: 2` and `publishOn` in epoch milliseconds. Duplication still starts in draft state `4`; the final PUT sets state `2` and the app’s selected future publication instant. Missing/past times are blocked before queueing and again before saving. Only drafts or future scheduled owned duplicates may be updated. The recorded timestamp `1798527600000` is December 29, 2026 at 02:00 Eastern, despite the intended 09:00; the app converts its explicit timezone selection instead of copying that example timestamp. Parsha in Five and Q&A writes remain blocked until their own recordings establish the fields that must stay unchanged.
+
+Connection repair reuses a verified encrypted session or checks the saved session in app-owned Chrome with simultaneous browser/native reads before retry. Authentication failures pause the job without consuming retries. The encrypted credential password dialog opens on startup; Work offline leaves credential-dependent jobs paused.

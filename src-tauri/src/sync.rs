@@ -14,6 +14,9 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
         "driveVideoCleanup" => submitted_drive_video(e).map(|r| r.id.clone()),
         "driveVideoSharing" | "torahIngest" => e.remote.get("driveVideo").map(|r| r.id.clone()),
         "torahSubmit" => torah_workflow::submission_fingerprint(e),
+        "squarespace" => Some(crate::integrations::squarespace_plan::draft_fingerprint(
+            e, s,
+        )),
         "audio" => e.media.get("audio").map(|m| m.identity.clone()),
         "audioRename" => e
             .remote
@@ -149,7 +152,7 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         let op = e.operations.entry(job.operation.clone()).or_default();
         op.status = match job.state.as_str() {
             "Completed" => {
-                if job.operation == "youtubeMetadata"
+                if matches!(job.operation.as_str(), "youtubeMetadata" | "squarespace")
                     && job
                         .result
                         .as_ref()
@@ -158,6 +161,8 @@ async fn run(state: Arc<AppState>, mut job: Job) {
                     && !stale
                 {
                     "Scheduled"
+                } else if job.operation == "squarespace" {
+                    "Synchronized"
                 } else if job.operation == "torahSubmit" {
                     "Submitted"
                 } else {
@@ -172,7 +177,9 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         if stale && job.state == "Completed" {
             op.status = "Changes pending".into();
         }
-        op.message = if job.operation == "driveVideoCleanup" && job.state == "Completed" {
+        op.message = if job.operation == "squarespace" && job.state == "Completed" {
+            "Scheduled state, publication time, and content verified on Squarespace.".into()
+        } else if job.operation == "driveVideoCleanup" && job.state == "Completed" {
             "The submitted Drive video was permanently deleted without moving it to Trash.".into()
         } else {
             job.message.clone()
@@ -181,7 +188,7 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         op.fingerprint = job.fingerprint.clone();
         if job.state == "Completed" {
             op.last_success = Some(Utc::now().to_rfc3339());
-            if job.operation == "youtubeMetadata" {
+            if matches!(job.operation.as_str(), "youtubeMetadata" | "squarespace") {
                 op.confirmed_publication = job
                     .result
                     .as_ref()
@@ -252,6 +259,21 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
             job.result = Some(json!({"publishAt":confirmed}));
         }
         "youtubeThumbnail" => google::thumbnail(&state, &e).await?,
+        "squarespace" => {
+            google::youtube_video_access(
+                &state,
+                e.remote
+                    .get("youtube")
+                    .ok_or_else(|| "Upload the video first".to_string())?
+                    .id
+                    .as_str(),
+            )
+            .await?;
+            state
+                .squarespace
+                .save_main_draft(&state.db, job, &e, &settings)
+                .await?;
+        }
         _ => {
             return Err(Failure::permanent(
                 "This platform operation is not yet verified",

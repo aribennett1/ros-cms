@@ -51,7 +51,7 @@ Rust adapters contain streamed B2 uploads, ownership/collision checks, server-si
 
 Torah Anytime now authenticates with the encrypted vault credentials, automatically ingests the shareable Drive video, waits for import completion, and requires **Submit to Torah Anytime** before creating a lecture and calling `/publish`. Submission snapshots, upload/lecture IDs, retry checkpoints, duplicate prevention, and post-authorization change indicators are persisted. Scheduled submissions require matching remote timestamp readback before `/publish`. After `/publish` succeeds, a separate cleanup job permanently deletes the submitted Drive video by ID without moving it to Trash. Cleanup failures can be retried without repeating the lecture submission; local videos, thumbnails, and newer replacement files are retained. No production episodes have been modified; the workflow is tested with mocked HTTP and still needs controlled live verification.
 
-Remaining work includes B2 multipart upload/copy and safe downstream cleanup, authenticated Squarespace 7.0 template/field verification and publishing, Drive filename synchronization, YouTube playlist/schedule readiness, and live verification of Torah Anytime ingestion and native scheduling. See [setup.md](setup.md) for account and series configuration.
+Remaining work includes B2 multipart upload/copy and safe downstream cleanup, live verification of Squarespace main-show scheduling and other-series mappings, Drive filename synchronization, YouTube playlist/schedule readiness, and live verification of Torah Anytime ingestion and native scheduling. See [setup.md](setup.md) for account and series configuration.
 
 ## Local data and generated files
 
@@ -75,6 +75,6 @@ These use isolated headless profiles and local fixtures, without real Google/Squ
 
 The episode editor supports **Remove from this Mac…** to remove local records and queued jobs while retaining remote uploads and source media. Settings offers an **encrypted credential file** unlocked once per app session. See [setup.md](setup.md).
 
-Full show notes/video descriptions and the short Squarespace sponsorship blurb are separate. Squarespace's duplication rules, collection IDs, preserved footer, preview, and read-only template inspector are documented in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). Remote draft duplication and saving remain unfinished.
+Full show notes/video descriptions and the short Squarespace sponsorship blurb are separate. Squarespace's duplication rules, collection IDs, preserved footer, preview, and read-only template inspector are documented in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). Main-show duplication, block mapping, thumbnail replacement, and scheduled save/readback are implemented from the supplied HAR, behind an explicit **Schedule main episode on Squarespace** action. Live response handling still needs verification; Other-series writes remain unfinished.
 
 Torah Anytime now has linked topic/subtopic dropdowns for series defaults and per-episode overrides. The bundled TAT Scraper catalog supplies the IDs; the backend validates parent/child relationships and freezes the reviewed selection when submitting. See [setup.md](setup.md#4-torah-anytime--automatic-ingestion-and-explicit-submission).

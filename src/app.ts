@@ -17,7 +17,7 @@ const OP_NAMES: Record<string, string> = {
   youtubeThumbnail: "YouTube thumbnail",
   driveVideo: "Drive video",
   driveThumbnail: "Drive thumbnail",
-  squarespace: "Squarespace draft",
+  squarespace: "Squarespace post",
   torahIngest: "Torah Anytime ingestion",
   torahSubmit: "Torah Anytime submission",
   driveVideoSharing: "Drive video sharing",
@@ -49,6 +49,9 @@ const thumbnailUrls = new Map<string, string>();
 let noticeTimer: ReturnType<typeof setTimeout>;
 let credentialStorage = { encryptedFile: false, locked: true };
 let vaultBusy = false;
+let vaultPromptOpen = false;
+let vaultError = "";
+let squarespaceDraftBusy = false;
 let squarespaceBusy = false;
 let squarespaceBrowser = false;
 let squarespaceMessage = "";
@@ -124,8 +127,8 @@ function episodeStatus(e: EpisodeView) {
   if (ops.some((o) => ["Uploading", "Synchronizing"].includes(o.status)))
     return "In progress";
   if (
-    e.operations.youtubeSchedule?.status === "Scheduled" &&
-    e.operations.squarespaceSchedule?.status === "Scheduled"
+    e.operations.youtubeMetadata?.status === "Scheduled" &&
+    e.operations.squarespace?.status === "Scheduled"
   )
     return "Scheduled";
   return "Preparation";
@@ -141,7 +144,7 @@ function formatDate(e: EpisodeView) {
   }
 }
 function shell(content) {
-  return `<div class="shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">O</div><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
+  return `<div class="shell" ${vaultPromptOpen ? 'inert aria-hidden="true"' : ""}><aside class="sidebar"><div class="brand"><div class="brand-mark">O</div><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
     SERIES,
   )
     .map(
@@ -150,7 +153,7 @@ function shell(content) {
     )
     .join(
       "",
-    )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${credentialStorage.locked ? '<section class="card"><h2>Credential vault locked</h2><p>Background work is paused. Create or unlock your encrypted credential file in Settings.</p><button data-action="settings">Open Settings</button></section>' : ""}${content}</div></main></div>${state.modal ? modal() : ""}`;
+    )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${credentialStorage.locked ? '<section class="card"><h2>Credential vault locked</h2><p>Background work is paused. Create or unlock your encrypted credential file in Settings.</p><button data-action="open-vault-prompt">Unlock credentials</button></section>' : ""}${content}</div></main></div>${vaultPromptOpen ? vaultDialog() : state.modal ? modal() : ""}`;
 }
 function dashboard() {
   const counts = {
@@ -255,7 +258,7 @@ function squarespacePlan(e: EpisodeView) {
   const p = e.squarespace;
   if (!p)
     return "<p>Reopen the current desktop app to load the duplication plan.</p>";
-  return `<p>Duplicate ${p.templateId ? `template ${esc(p.templateId)}` : "the latest existing post"}. This preview does not save to Squarespace yet.</p><div class="preview">Title: ${esc(p.title)}
+  return `<p id="squarespace-auth-status" role="status">${esc(squarespaceMessage)}</p><span id="squarespace-auth-controls">${squarespaceBusy ? '<button data-action="cancel-squarespace">Cancel connection check</button>' : ""}</span><p>Duplicate ${p.templateId ? `template ${esc(p.templateId)}` : "the latest published post"}.${e.remote.squarespace ? ` Saved duplicate ID: ${esc(e.remote.squarespace.id)}.` : ""} Main-show posts use the reviewed scheduled-save mapping below.</p><div class="preview">Title: ${esc(p.title)}
 YouTube ID: ${esc(p.videoId || "Waiting for upload")}
 Audio link: ${esc(p.audioUrl || "Waiting for upload")}
 Audio title: ${esc(p.audioTitle)}
@@ -263,7 +266,7 @@ Podcast title: ${esc(p.title)}
 File size: ${esc(p.fileSize || "Waiting for upload")}
 URL slug: ${esc(p.slug)}
 Thumbnail: ${esc(p.thumbnailName)}
-Save: ${p.publishAt ? "Scheduled at " + esc(p.publishAt) : "Draft"}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
+Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${e.series === "main" ? `<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule main episode on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>` : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
 }
 function operations(e) {
   const keys = [
@@ -273,14 +276,14 @@ function operations(e) {
   return keys
     .map((key) => {
       const op =
-        key === "squarespace"
+        key === "squarespace" && e.series !== "main"
           ? {
               status: "Not implemented",
               message:
-                "Squarespace sign-in is available. Draft creation and scheduling are not implemented yet.",
+                "This series still needs a captured duplication/save workflow. Native scheduling is not implemented.",
             }
           : e.operations[key] || { status: "Not started" };
-      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">Retry operation</button>` : ""}${op.status === "Review required" ? "<p>Inspect the destination before any restart. Automatic retry is paused.</p>" : ""}</div>`;
+      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">${key === "squarespace" ? "Verify connection & retry" : "Retry operation"}</button>` : ""}${op.status === "Review required" ? "<p>Inspect the destination before any restart. Automatic retry is paused.</p>" : ""}</div>`;
     })
     .join("");
 }
@@ -289,6 +292,7 @@ function remoteLinks(e) {
   const links = [
     ["Tracked audio", d.audioUrl],
     ["YouTube", d.youtubeUrl],
+    ["Squarespace post", e.remote.squarespace?.url],
     ["Drive video", e.remote.driveVideo?.url],
     ["Drive thumbnail", e.remote.driveThumbnail?.url],
   ];
@@ -408,7 +412,7 @@ function torahPreview(e: EpisodeView) {
 }
 function settingsScreen() {
   const settings = state.settings;
-  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; 7.0 post creation and updates are still unfinished.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded uses the publication date and time. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
+  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; Main-show draft creation is available from the episode editor. Other-series writes still need field mapping.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded uses the publication date and time. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
     SERIES,
   )
     .map(
@@ -419,15 +423,45 @@ function settingsScreen() {
       "",
     )}<section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
 }
+function vaultPasswordForm(id: string) {
+  return `<form id="${id}"><label class="field"><span>Vault password</span><input type="password" name="vaultPassword" autocomplete="${credentialStorage.encryptedFile ? "current-password" : "new-password"}" required autofocus></label>${credentialStorage.encryptedFile ? "" : '<label class="field"><span>Confirm password</span><input type="password" name="vaultConfirm" autocomplete="new-password" required></label><p>Enter service credentials or reconnect after creating the file.</p>'}<p class="vault-error danger-text" role="alert">${esc(vaultError)}</p><button type="submit" ${vaultBusy ? "disabled" : ""}>${vaultBusy ? "Unlocking…" : credentialStorage.encryptedFile ? "Unlock vault" : "Create encrypted vault"}</button></form>`;
+}
+function vaultDialog() {
+  return `<div class="modal-backdrop"><section class="modal vault-dialog" role="dialog" aria-modal="true" aria-labelledby="vault-dialog-title"><h2 id="vault-dialog-title">${credentialStorage.encryptedFile ? "Unlock credentials" : "Set up encrypted credentials"}</h2><p>Enter your password once for this app session. Background work waits until the encrypted file is unlocked.</p>${vaultPasswordForm("vault-unlock-prompt-form")}<button data-action="skip-vault-unlock" ${vaultBusy ? "disabled" : ""}>Work offline</button></section></div>`;
+}
 function vaultControls() {
   if (credentialStorage.encryptedFile && !credentialStorage.locked)
     return `<section class="card"><h2>Credential storage</h2><p>Encrypted file unlocked for this app session. No OS credential prompts are needed.</p><button data-action="lock-vault">Lock credentials</button><p>The vault locks when you quit. Existing Chrome profiles keep their own browser login data.</p></section>`;
-  return `<section class="card"><h2>Credential storage</h2><p>${credentialStorage.encryptedFile ? "Unlock your encrypted credential file once for this app session." : "Create your encrypted credential file. Choose a password of at least 12 characters; it cannot be recovered."}</p><form id="vault-form"><label class="field"><span>Vault password</span><input type="password" name="vaultPassword" autocomplete="${credentialStorage.encryptedFile ? "current-password" : "new-password"}" required></label>${credentialStorage.encryptedFile ? "" : '<label class="field"><span>Confirm password</span><input type="password" name="vaultConfirm" autocomplete="new-password" required></label><p>Enter service credentials or reconnect after creating the file.</p>'}<button type="submit" ${vaultBusy ? "disabled" : ""}>${vaultBusy ? "Working…" : credentialStorage.encryptedFile ? "Unlock vault" : "Create encrypted vault"}</button></form></section>`;
+  return `<section class="card"><h2>Credential storage</h2><p>${credentialStorage.encryptedFile ? "Unlock your encrypted credential file once for this app session." : "Create your encrypted credential file. Choose a password of at least 12 characters; it cannot be recovered."}</p>${vaultPromptOpen ? "<p>Use the password dialog to continue.</p>" : vaultPasswordForm("vault-form")}</section>`;
+}
+async function ensureSquarespaceConnection() {
+  squarespaceMessage = "Verifying Squarespace before continuing…";
+  squarespaceBusy = true;
+  squarespaceBrowser = true;
+  updateSquarespaceControls();
+  try {
+    squarespaceMessage = await invoke<string>("ensure_squarespace_connection");
+    state.settings = await invoke<Settings>("get_settings");
+    SERIES = state.settings.series;
+  } finally {
+    squarespaceBusy = false;
+    squarespaceBrowser = false;
+    updateSquarespaceControls();
+  }
 }
 function squarespaceButtons() {
   return `<button data-action="connect-squarespace" ${squarespaceBusy ? "disabled" : ""}>Connect Squarespace</button><button data-action="reconnect-squarespace" ${squarespaceBusy ? "disabled" : ""}>Reconnect</button><button data-action="test-squarespace" ${squarespaceBusy ? "disabled" : ""}>Test connection</button><button data-action="simultaneous-squarespace" ${squarespaceBusy ? "disabled" : ""}>Test simultaneous use</button><button data-action="cancel-squarespace" ${squarespaceBusy && squarespaceBrowser ? "" : "hidden"}>Cancel sign-in</button>`;
 }
 function updateSquarespaceControls() {
+  const episodeStatus = document.querySelector<HTMLElement>(
+    "#squarespace-auth-status",
+  );
+  if (episodeStatus) episodeStatus.textContent = squarespaceMessage;
+  const controls = document.querySelector("#squarespace-auth-controls");
+  if (controls)
+    controls.innerHTML = squarespaceBusy
+      ? '<button data-action="cancel-squarespace">Cancel connection check</button>'
+      : "";
   const card = document.querySelector("#squarespace-settings");
   if (!card) return;
   card.querySelector(".button-row")!.innerHTML = squarespaceButtons();
@@ -462,7 +496,9 @@ function render() {
         ? settingsScreen()
         : dashboard(),
   );
-  if (state.modal)
+  if (vaultPromptOpen)
+    root.querySelector<HTMLInputElement>(".vault-dialog input")?.focus();
+  else if (state.modal)
     root.querySelector<HTMLButtonElement>(".series-choice")?.focus();
 }
 
@@ -477,6 +513,7 @@ async function refresh(preserveInputs = false) {
   document.querySelector("#operations")!.innerHTML = operations(e);
   document.querySelector("#editor-status")!.innerHTML = badge(episodeStatus(e));
   document.querySelector("#remote-links")!.innerHTML = remoteLinks(e);
+  document.querySelector("#squarespace-plan")!.innerHTML = squarespacePlan(e);
   document.querySelector("#submission-preview")!.innerHTML = torahPreview(e);
 }
 let pendingSaves = Promise.resolve();
@@ -550,10 +587,50 @@ root.addEventListener("click", async (event) => {
     await pendingSettingsSaves;
     if (
       settingsSaveError &&
-      ["submit-torah", "connect", "test", "create"].includes(action || "")
+      [
+        "submit-torah",
+        "save-squarespace-draft",
+        "connect",
+        "test",
+        "create",
+      ].includes(action || "")
     )
       throw new Error("Resolve the Settings save error before continuing.");
-    if (action === "inspect-squarespace") {
+    if (action === "open-vault-prompt") {
+      vaultPromptOpen = true;
+      vaultError = "";
+      render();
+    } else if (action === "skip-vault-unlock") {
+      if (!vaultBusy) {
+        vaultPromptOpen = false;
+        vaultError = "";
+        render();
+      }
+    } else if (action === "save-squarespace-draft") {
+      if (squarespaceDraftBusy) return;
+      squarespaceDraftBusy = true;
+      button.setAttribute("disabled", "");
+      try {
+        const episodeId = state.active;
+        await pendingSaves;
+        if (!state.saved)
+          throw new Error(
+            "Resolve the local save error before preparing a draft.",
+          );
+        await ensureSquarespaceConnection();
+        const episode = await invoke<EpisodeView>("save_squarespace_draft", {
+          id: episodeId,
+        });
+        state.episodes[state.episodes.findIndex((e) => e.id === episode.id)] =
+          episode;
+        notify(
+          "Main-show scheduling queued. The saved state and publication time will be verified.",
+        );
+      } finally {
+        squarespaceDraftBusy = false;
+        render();
+      }
+    } else if (action === "inspect-squarespace") {
       button.setAttribute("disabled", "");
       try {
         notify(
@@ -565,6 +642,8 @@ root.addEventListener("click", async (event) => {
     } else if (action === "lock-vault") {
       await invoke("lock_credential_vault");
       credentialStorage = await invoke("credential_storage_status");
+      vaultPromptOpen = true;
+      vaultError = "";
       render();
       notify("Credential vault locked. New background operations are paused.");
     } else if (action === "remove-local") {
@@ -641,6 +720,11 @@ root.addEventListener("click", async (event) => {
         "Torah Anytime submission authorized. The final calls will use the reviewed metadata.",
       );
     } else if (action === "retry") {
+      if (id === "squarespace") {
+        if (squarespaceBusy) return;
+        button.setAttribute("disabled", "");
+        await ensureSquarespaceConnection();
+      }
       await invoke("retry_operation", { id: state.active, operation: id });
       notify("Operation queued for retry.");
     } else if (action === "reset-description") {
@@ -733,7 +817,7 @@ root.addEventListener("click", async (event) => {
 });
 root.addEventListener("submit", async (event) => {
   const form = event.target as HTMLFormElement;
-  if (form.id !== "vault-form") return;
+  if (!["vault-form", "vault-unlock-prompt-form"].includes(form.id)) return;
   event.preventDefault();
   if (vaultBusy) return;
   const passwordInput = form.elements.namedItem(
@@ -750,6 +834,9 @@ root.addEventListener("submit", async (event) => {
   passwordInput.value = "";
   if (confirmation) confirmation.value = "";
   vaultBusy = true;
+  vaultError = "";
+  const errorElement = form.querySelector<HTMLElement>(".vault-error");
+  if (errorElement) errorElement.textContent = "";
   const submit = form.querySelector<HTMLButtonElement>(
     'button[type="submit"]',
   )!;
@@ -762,11 +849,16 @@ root.addEventListener("submit", async (event) => {
       { password },
     );
     credentialStorage = await invoke("credential_storage_status");
+    vaultPromptOpen = false;
+    vaultError = "";
     render();
     await updateCredentialStatus();
     notify("Encrypted credentials unlocked for this session.");
   } catch (error) {
-    notify(String(error));
+    vaultError = String(error);
+    if (errorElement) errorElement.textContent = vaultError;
+    passwordInput.focus();
+    notify(vaultError);
   } finally {
     vaultBusy = false;
     submit.disabled = false;
@@ -890,6 +982,31 @@ root.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("keydown", (event) => {
+  if (vaultPromptOpen) {
+    if (event.key === "Escape" && !vaultBusy) {
+      event.preventDefault();
+      vaultPromptOpen = false;
+      render();
+      return;
+    }
+    if (event.key === "Tab") {
+      const fields = [
+        ...document.querySelectorAll<HTMLElement>(
+          ".vault-dialog input, .vault-dialog button:not([disabled])",
+        ),
+      ];
+      const first = fields[0],
+        last = fields.at(-1);
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }
+    return;
+  }
   if (!state.modal) return;
   if (event.key === "Escape") {
     state.modal = false;
@@ -977,6 +1094,7 @@ async function boot() {
     invoke<Settings>("get_settings"),
   ]);
   SERIES = state.settings.series;
+  vaultPromptOpen = credentialStorage.locked;
   for (const type of ["enter", "over", "drop", "leave"] as const) {
     await listen<{ paths?: string[]; position?: { x: number; y: number } }>(
       `tauri://drag-${type}`,

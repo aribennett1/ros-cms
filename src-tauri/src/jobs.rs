@@ -23,6 +23,38 @@ pub struct Job {
     pub youtube_channel_id: Option<String>,
 }
 impl Database {
+    pub fn authorize_squarespace_draft(&self, id: &str, settings: &Settings) -> Result<()> {
+        let c = self.0.lock().map_err(|_| "Database lock failed")?;
+        let raw: String = c
+            .query_row("SELECT document FROM episodes WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "Episode not found")?;
+        let episode: Episode = serde_json::from_str(&raw).map_err(|_| "Invalid saved episode")?;
+        if episode.series != "main" {
+            return Err("Only the main-show draft workflow is mapped. Parsha and Q&A captures are still needed.".into());
+        }
+        let p = crate::integrations::squarespace_plan::plan(
+            &episode,
+            settings,
+            &derive(&episode, settings),
+        );
+        if !p.blockers.is_empty() {
+            return Err(p.blockers.join(" "));
+        }
+        let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE episode_id=?1 AND operation='squarespace' AND state IN ('Pending','Running','Review required'))",[id],|r|r.get(0)).map_err(|_| "Cannot check draft work")?;
+        if busy {
+            return Err("A draft operation is already pending, running, or awaiting remote review. It will not be duplicated.".into());
+        }
+        let fp = crate::integrations::squarespace_plan::draft_fingerprint(&episode, settings);
+        let failed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE episode_id=?1 AND operation='squarespace' AND fingerprint=?2 AND state IN ('Failed','Authentication required'))",params![id,fp],|r|r.get(0)).map_err(|_| "Cannot check draft checkpoint")?;
+        if failed {
+            return Err(
+                "Use Retry operation for this failed draft to retain its saved checkpoint.".into(),
+            );
+        }
+        enqueue(&c, &episode, "squarespace", fp)
+    }
     pub fn queue(&self, e: &Episode, operation: &str, fingerprint: String) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
         enqueue(&c, e, operation, fingerprint)
@@ -118,20 +150,32 @@ impl Database {
         Ok(())
     }
     pub fn retry(&self, id: &str, operation: &str) -> Result<()> {
+        self.retry_current(id, operation, None)
+    }
+    pub fn retry_current(
+        &self,
+        id: &str,
+        operation: &str,
+        fingerprint: Option<String>,
+    ) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
-        let text:Option<String>=c.query_row("SELECT document FROM jobs WHERE episode_id=?1 AND operation=?2 AND state='Failed' ORDER BY rowid DESC LIMIT 1",params![id,operation],|r|r.get(0)).optional().map_err(|_|"Cannot retry operation")?;
+        let text:Option<String>=c.query_row("SELECT document FROM jobs WHERE episode_id=?1 AND operation=?2 AND state IN ('Failed','Authentication required') ORDER BY rowid DESC LIMIT 1",params![id,operation],|r|r.get(0)).optional().map_err(|_|"Cannot retry operation")?;
         let Some(text) = text else {
             return Err("No failed operation is available for retry. Ambiguous operations require remote review.".into());
         };
         let mut job: Job = serde_json::from_str(&text).map_err(|_| "Invalid job")?;
+        if let Some(fingerprint) = fingerprint {
+            job.fingerprint = fingerprint;
+        }
         job.state = "Pending".into();
         job.attempts = 0;
         job.next_attempt = 0;
         c.execute(
-            "UPDATE jobs SET state='Pending',attempts=0,next_attempt=0,document=?2 WHERE id=?1",
+            "UPDATE jobs SET state='Pending',attempts=0,next_attempt=0,document=?2,fingerprint=?3 WHERE id=?1",
             params![
                 job.id,
-                serde_json::to_string(&job).map_err(|_| "Invalid job")?
+                serde_json::to_string(&job).map_err(|_| "Invalid job")?,
+                job.fingerprint
             ],
         )
         .map_err(|_| "Cannot retry operation")?;
@@ -144,14 +188,25 @@ pub struct Failure {
     pub retryable: bool,
     pub ambiguous: bool,
     pub waiting: bool,
+    pub authentication: bool,
 }
 impl Failure {
+    pub fn authentication(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            ambiguous: false,
+            waiting: false,
+            authentication: true,
+        }
+    }
     pub fn waiting(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: true,
             ambiguous: false,
             waiting: true,
+            authentication: false,
         }
     }
     pub fn permanent(message: impl Into<String>) -> Self {
@@ -160,6 +215,7 @@ impl Failure {
             retryable: false,
             ambiguous: false,
             waiting: false,
+            authentication: false,
         }
     }
     pub fn transient(message: impl Into<String>) -> Self {
@@ -168,6 +224,7 @@ impl Failure {
             retryable: true,
             ambiguous: false,
             waiting: false,
+            authentication: false,
         }
     }
     pub fn uncertain(message: impl Into<String>) -> Self {
@@ -176,6 +233,7 @@ impl Failure {
             retryable: false,
             ambiguous: true,
             waiting: false,
+            authentication: false,
         }
     }
 }
@@ -192,6 +250,11 @@ pub fn complete(job: &mut Job, outcome: std::result::Result<(), Failure>) {
             job.message.clear();
         }
         Err(error) => {
+            if error.authentication {
+                job.state = "Authentication required".into();
+                job.message = error.message;
+                return;
+            }
             if error.waiting {
                 job.state = "Pending".into();
                 job.next_attempt = Utc::now().timestamp() + 15;
@@ -229,6 +292,24 @@ mod tests {
         db.recover().unwrap();
         assert!(db.claim().unwrap().is_none());
         assert!(db.retry(&e.id, "youtube").is_err());
+    }
+    #[test]
+    fn authentication_pauses_without_losing_checkpoint_or_consuming_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("auth.sqlite")).unwrap();
+        let e = Episode::new("main", Some(1), "UTC").unwrap();
+        db.insert(&e).unwrap();
+        db.queue(&e, "squarespace", "goal".into()).unwrap();
+        let mut job = db.claim().unwrap().unwrap();
+        job.result = Some(serde_json::json!({"duplicateId":"saved-copy"}));
+        complete(&mut job, Err(Failure::authentication("Verify connection")));
+        assert_eq!(job.state, "Authentication required");
+        assert_eq!(job.attempts, 0);
+        db.save_job(&job).unwrap();
+        assert!(db.claim().unwrap().is_none());
+        db.retry(&e.id, "squarespace").unwrap();
+        let resumed = db.claim().unwrap().unwrap();
+        assert_eq!(resumed.result.unwrap()["duplicateId"], "saved-copy");
     }
     #[test]
     fn bounded_retry() {

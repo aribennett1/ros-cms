@@ -24,6 +24,13 @@ pub struct SquarespacePlan {
     pub preserve: Vec<String>,
     pub blockers: Vec<String>,
 }
+pub(crate) fn draft_fingerprint(e: &Episode, s: &Settings) -> String {
+    fingerprint(&(
+        plan(e, s, &derive(e, s)),
+        e.media.get("thumbnail").map(|m| &m.identity),
+        e.remote.get("audio").map(|r| &r.identity),
+    ))
+}
 pub fn plan(e: &Episode, s: &Settings, d: &Derived) -> SquarespacePlan {
     let config = &s.series[&e.series];
     let main = e.series == "main";
@@ -56,11 +63,20 @@ pub fn plan(e: &Episode, s: &Settings, d: &Derived) -> SquarespacePlan {
     if let Some(error) = &d.schedule_error {
         blockers.push(error.clone());
     }
+    if main
+        && !e
+            .publish_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .is_some_and(|v| v > chrono::Utc::now())
+    {
+        blockers.push("Choose a future publication date and time.".into());
+    }
     let mut preserve = vec![
         "Duplicate the existing post; keep its layout and all unedited blocks.".into(),
         "Keep artist, author, subtitle, design settings, and blank source URL.".into(),
         "Replace the Options thumbnail without deleting its source media file.".into(),
-        "Save a draft or native schedule; never use Save & Publish.".into(),
+        "Save as Scheduled at the selected publication time and verify the saved state and timestamp.".into(),
     ];
     if main {
         preserve.push(
@@ -80,7 +96,7 @@ pub fn plan(e: &Episode, s: &Settings, d: &Derived) -> SquarespacePlan {
             .map(|r| r.id.clone())
             .unwrap_or_default(),
         audio_url: d.audio_url.clone(),
-        audio_title: e.title.clone(),
+        audio_title: d.title.clone(),
         file_size: audio.map(|r| r.bytes.to_string()).unwrap_or_default(),
         podcast_summary: main.then(|| d.squarespace_blurb.clone()),
         podcast_notes: main.then(|| d.squarespace_blurb.clone()),

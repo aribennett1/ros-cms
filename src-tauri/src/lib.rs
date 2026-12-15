@@ -327,6 +327,24 @@ async fn connect_squarespace(state: State<'_, Arc<AppState>>) -> Result<String> 
     result
 }
 #[tauri::command]
+async fn ensure_squarespace_connection(state: State<'_, Arc<AppState>>) -> Result<String> {
+    let profile = state
+        .handle
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Cannot locate Squarespace browser data")?
+        .join("squarespace-chrome");
+    let handle = state.handle.clone();
+    let result = state
+        .squarespace
+        .ensure_connection(&profile, move |message| {
+            let _ = handle.emit("squarespace-auth-progress", message);
+        })
+        .await;
+    record_squarespace_status(&state, &result)?;
+    result
+}
+#[tauri::command]
 async fn inspect_squarespace_template(
     state: State<'_, Arc<AppState>>,
     series: String,
@@ -348,6 +366,17 @@ fn cancel_squarespace(state: State<'_, Arc<AppState>>) {
     state.squarespace.cancel_connect();
 }
 #[tauri::command]
+fn save_squarespace_draft(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeView> {
+    if !auth::ready() {
+        return Err("Unlock your credential vault first.".into());
+    }
+    let settings = state.db.settings()?;
+    state.squarespace.require_verified_session()?;
+    state.db.authorize_squarespace_draft(&id, &settings)?;
+    let _ = state.handle.emit("episode-changed", &id);
+    Ok(view(state.db.get(&id)?, &settings))
+}
+#[tauri::command]
 fn submit_torah(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeView> {
     auth::get("torah-email")?;
     auth::get("torah-password")?;
@@ -358,7 +387,28 @@ fn submit_torah(state: State<'_, Arc<AppState>>, id: String) -> Result<EpisodeVi
 }
 #[tauri::command]
 fn retry_operation(state: State<'_, Arc<AppState>>, id: String, operation: String) -> Result<()> {
-    state.db.retry(&id, &operation)
+    if operation == "squarespace" {
+        auth::ready()
+            .then_some(())
+            .ok_or("Unlock credentials first")?;
+        state.squarespace.require_verified_session()?;
+        let e = state.db.get(&id)?;
+        let settings = state.db.settings()?;
+        let plan =
+            integrations::squarespace_plan::plan(&e, &settings, &domain::derive(&e, &settings));
+        if !plan.blockers.is_empty() {
+            return Err(plan.blockers.join(" "));
+        }
+        state.db.retry_current(
+            &id,
+            &operation,
+            Some(integrations::squarespace_plan::draft_fingerprint(
+                &e, &settings,
+            )),
+        )
+    } else {
+        state.db.retry(&id, &operation)
+    }
 }
 #[tauri::command]
 async fn open_link(url: String) -> Result<()> {
@@ -462,8 +512,10 @@ pub fn run() {
             save_credential,
             connect_google,
             connect_squarespace,
+            ensure_squarespace_connection,
             cancel_squarespace,
             inspect_squarespace_template,
+            save_squarespace_draft,
             test_connection,
             retry_operation,
             submit_torah,

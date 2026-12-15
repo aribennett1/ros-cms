@@ -1,0 +1,232 @@
+{
+  "id": "333333333333333333333333",
+  "collectionId": "111111111111111111111111",
+  "authorId": "444444444444444444444444",
+  "version": 3,
+  "title": "Old title (Ep. 9)",
+  "urlId": "9",
+  "body": {
+    "raw": false,
+    "layout": {
+      "columns": 12,
+      "rows": [
+        {
+          "columns": [
+            {
+              "span": 12,
+              "blocks": [
+                {
+                  "type": 1337,
+                  "id": "fixture-block-0",
+                  "value": {
+                    "html": "<div class=\"video-container\"><iframe width=\"560\" height=\"315\" src=\"https://www.youtube.com/embed/aaaaaaaaaaa?rel=0\" allowfullscreen></iframe></div>",
+                    "customThumbEnabled": false,
+                    "embedBlockType": "code_snippet",
+                    "width": 560,
+                    "height": 315,
+                    "transforms": {
+                      "rotation": {
+                        "z": {
+                          "value": 0,
+                          "unit": "deg"
+                        }
+                      },
+                      "scale": {
+                        "x": {
+                          "value": 100,
+                          "unit": "%"
+                        },
+                        "y": {
+                          "value": 100,
+                          "unit": "%"
+                        }
+                      },
+                      "opacity": {
+                        "value": 100,
+                        "unit": "%"
+                      },
+                      "offset": {
+                        "x": {
+                          "value": 0,
+                          "unit": "px"
+                        },
+                        "y": {
+                          "value": 0,
+                          "unit": "px"
+                        }
+                      },
+                      "origin": {
+                        "x": {
+                          "value": 50,
+                          "unit": "%"
+                        },
+                        "y": {
+                          "value": 50,
+                          "unit": "%"
+                        }
+                      },
+                      "skew": {
+                        "x": {
+                          "value": 0,
+                          "unit": "deg"
+                        },
+                        "y": {
+                          "value": 0,
+                          "unit": "deg"
+                        }
+                      }
+                    },
+                    "animations": []
+                  },
+                  "definitionName": "website.components.embed"
+                },
+                {
+                  "type": 1337,
+                  "id": "fixture-block-1",
+                  "value": {
+                    "audioAssetLength": "10",
+                    "podcastingUrlPrefix": "",
+                    "containerStyles": {
+                      "backgroundEnabled": false,
+                      "stretchedToFill": false
+                    },
+                    "iTunesEpisodeType": "full",
+                    "showDownload": true,
+                    "colorTheme": "dark",
+                    "iTunesDuration": "",
+                    "iTunesExplicit": false,
+                    "iTunesTitle": "Old title",
+                    "audioAssetMimeTypeSelector": "audio/mpeg",
+                    "iTunesClosedCaptioned": false,
+                    "transforms": {
+                      "rotation": {
+                        "z": {
+                          "value": 0,
+                          "unit": "deg"
+                        }
+                      },
+                      "scale": {
+                        "x": {
+                          "value": 100,
+                          "unit": "%"
+                        },
+                        "y": {
+                          "value": 100,
+                          "unit": "%"
+                        }
+                      },
+                      "opacity": {
+                        "value": 100,
+                        "unit": "%"
+                      },
+                      "offset": {
+                        "x": {
+                          "value": 0,
+                          "unit": "px"
+                        },
+                        "y": {
+                          "value": 0,
+                          "unit": "px"
+                        }
+                      },
+                      "origin": {
+                        "x": {
+                          "value": 50,
+                          "unit": "%"
+                        },
+                        "y": {
+                          "value": 50,
+                          "unit": "%"
+                        }
+                      },
+                      "skew": {
+                        "x": {
+                          "value": 0,
+                          "unit": "deg"
+                        },
+                        "y": {
+                          "value": 0,
+                          "unit": "deg"
+                        }
+                      }
+                    },
+                    "audioAssetMimeType": "audio/mpeg",
+                    "iTunesEpisode": "9",
+                    "audioAssetExternalUrl": "https://media.example.invalid/old.mp3",
+                    "iTunesSubtitle": "",
+                    "animations": [],
+                    "fileLocation": "external",
+                    "designStyle": "minimal",
+                    "excludeFromPodcasts": false,
+                    "iTunesSummary": "Old sponsor",
+                    "iTunesSeason": "",
+                    "title": "Old title",
+                    "iTunesEpisodeNote": {
+                      "html": "<p>Old sponsor</p>",
+                      "raw": false
+                    },
+                    "iTunesAuthor": "Fixture artist"
+                  },
+                  "definitionName": "website.components.audio"
+                },
+                {
+                  "type": 2,
+                  "id": "fixture-block-2",
+                  "value": {
+                    "engine": "wysiwyg",
+                    "source": "<p>Old sponsor</p>",
+                    "html": "<p>Old sponsor</p>",
+                    "textAttributes": []
+                  },
+                  "containerStyles": {
+                    "backgroundEnabled": false,
+                    "stretchedToFill": false
+                  }
+                },
+                {
+                  "type": 2,
+                  "id": "fixture-block-3",
+                  "value": {
+                    "engine": "wysiwyg",
+                    "source": "<p>📝 Submit your question: https://rabbiorlofsky.com/qa</p><p><a href=\"https://tinyurl.com/rabbiOrlofsky\">WhatsApp</a></p><p>Fixture footer: https://rabbiorlofsky.com/music — preserve exactly.</p>",
+                    "html": "<p>📝 Submit your question: https://rabbiorlofsky.com/qa</p><p><a href=\"https://tinyurl.com/rabbiOrlofsky\">WhatsApp</a></p><p>Fixture footer: https://rabbiorlofsky.com/music — preserve exactly.</p>",
+                    "textAttributes": []
+                  },
+                  "containerStyles": {
+                    "backgroundEnabled": false,
+                    "stretchedToFill": false
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "legacyPromotedLayout": true,
+      "promotedBlockId": null,
+      "collectionId": "111111111111111111111111",
+      "parentItemId": null,
+      "contentItemId": "333333333333333333333333",
+      "span": 12
+    },
+    "updatedOn": 1
+  },
+  "excerpt": {
+    "html": "<p>Old sponsor</p>",
+    "raw": false
+  },
+  "workflowState": 4,
+  "publishOn": 123,
+  "mainImageId": "333333333333333333333333",
+  "coverImageUrl": "https://images.squarespace-cdn.com/content/fixture/old.png",
+  "tags": ["preserve"],
+  "categories": ["preserve"],
+  "sourceUrl": "",
+  "mediaFocalPoint": {
+    "x": 0.4,
+    "y": 0.6
+  },
+  "unknownFutureField": {
+    "preserve": true
+  }
+}
