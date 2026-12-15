@@ -92,7 +92,9 @@ impl Squarespace {
             .try_lock()
             .map_err(|_| "A Squarespace connection check is already running")?;
         self.cancel.store(false, Ordering::SeqCst);
-        progress("Opening the dedicated Squarespace Chrome window…");
+        progress("Sign in using Continue with Google in the dedicated Chrome window, then quit that dedicated Chrome instance (Command-Q) to continue. The app is not controlling Chrome during sign-in.");
+        Browser::interactive_login(profile, &self.cancel).await?;
+        progress("Reopening the signed-in profile to verify simultaneous browser/API access…");
         let mut browser = Browser::launch(profile, false).await?;
         let result = self.capture(&mut browser, &progress).await;
         // Stop browser use of the copied session: it can rotate and invalidate the backend copy.
@@ -121,7 +123,7 @@ impl Squarespace {
             .unwrap_or("Mozilla/5.0")
             .to_string();
         let page = browser.page(&format!("{SITE}/config/pages")).await?;
-        progress("Sign in to Squarespace in Chrome using Continue with Google. The app will verify and save the session automatically.");
+        progress("Checking the saved browser sign-in. If Google sign-in is requested again, cancel and reconnect to sign in before verification.");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         let mut next_probe = tokio::time::Instant::now();
         let mut last_failure = None;

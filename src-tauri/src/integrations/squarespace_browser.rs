@@ -28,6 +28,72 @@ impl Browser {
             child: None,
         }
     }
+    /// Google sign-in runs without CDP. Only after the user closes Chrome do we
+    /// reopen this app-owned profile for the separately verified capture phase.
+    pub(super) async fn interactive_login(
+        profile: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        tokio::fs::create_dir_all(profile)
+            .await
+            .map_err(|_| "Cannot create the dedicated Squarespace Chrome profile")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|_| "Cannot protect the Squarespace browser profile")?;
+        }
+        // Close only an old app-owned debugging instance, never personal Chrome.
+        let endpoint = profile.join("DevToolsActivePort");
+        if let Ok(text) = tokio::fs::read_to_string(&endpoint).await {
+            if let Ok(socket) = connect_endpoint(&text).await {
+                let mut old = Self {
+                    socket,
+                    next_id: 0,
+                    child: None,
+                };
+                old.close().await?;
+            }
+        }
+        let _ = tokio::fs::remove_file(endpoint).await;
+        let mut child = Command::new(chrome_binary()?)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-sync",
+                "https://rabbiorlofsky.squarespace.com/config/pages",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Could not open Chrome for manual Squarespace sign-in")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = child.kill().await;
+                return Err("Squarespace sign-in cancelled. Saved credentials were kept.".into());
+            }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|_| "Cannot check the login browser")?
+            {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("The dedicated sign-in browser could not finish. Close its windows and reconnect.".into())
+                };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill().await;
+                return Err("Sign-in timed out. Reconnect, sign in, then quit the dedicated Chrome instance (Command-Q) to continue.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     pub(super) async fn launch(profile: &Path, headless: bool) -> Result<Self> {
         tokio::fs::create_dir_all(profile)
             .await
