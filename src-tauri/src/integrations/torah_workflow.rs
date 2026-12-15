@@ -363,7 +363,7 @@ mod tests {
         let path = directory.path().join("thumbnail.png");
         std::fs::write(&path, &image).unwrap();
         let mut s = Settings::default();
-        s.series.get_mut("main").unwrap().torah_config = r#"{"speaker":44,"category":5}"#.into();
+        s.series.get_mut("main").unwrap().torah_config = r#"{"speaker":44,"category":102}"#.into();
         s.series.get_mut("main").unwrap().description_template = "First line\nSecond line".into();
         let mut e = Episode::new("main", Some(1), &s.timezone).unwrap();
         e.title = "Reviewed title".into();
@@ -413,8 +413,59 @@ mod tests {
         db.insert(&e).unwrap();
         (directory, db, e, s)
     }
+    #[test]
+    fn topic_override_is_validated_and_frozen_at_authorization() {
+        let (_dir, db, e, s) = prepared();
+        db.update(&e.id, |latest| {
+            latest.torah_category = Some(8);
+            latest.torah_subcategory = Some(27);
+            Ok(())
+        })
+        .unwrap();
+        db.authorize_torah(&e.id, &s).unwrap();
+        let saved = db.get(&e.id).unwrap();
+        let old = &saved.torah_submission.as_ref().unwrap().snapshot.config;
+        assert_eq!(old.category, 8);
+        assert_eq!(old.subcategory, Some(27));
+        assert_eq!(old.speaker, 44);
+        let mut changed = saved.clone();
+        changed.torah_category = Some(23);
+        changed.torah_subcategory = None;
+        assert!(torah_preview(&changed, &s)
+            .changed_fields
+            .contains(&"configuration".into()));
+        assert_eq!(
+            changed
+                .torah_submission
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .config
+                .category,
+            8
+        );
+        changed.torah_subcategory = Some(27);
+        assert!(effective_torah_config(&changed, &s).is_err());
+        changed.torah_category = None;
+        changed.torah_subcategory = None;
+        assert_eq!(effective_torah_config(&changed, &s).unwrap().category, 102);
+    }
+    #[test]
+    fn recording_time_follows_publication_and_ignores_legacy_override() {
+        let (_dir, _db, mut e, s) = prepared();
+        assert_eq!(e.time, "09:00");
+        e.date = "2099-12-29".into();
+        e.timezone = "America/New_York".into();
+        e.publish_at = publication(&e.date, &e.time, &e.timezone).unwrap();
+        let snapshot = torah_snapshot(&e, &s).unwrap();
+        assert_eq!(snapshot.recorded_at, snapshot.publication);
+        assert_eq!(
+            snapshot.recorded_at.as_deref(),
+            Some("2099-12-29T14:00:00Z")
+        );
+    }
     fn lecture_expected() -> Value {
-        json!({"title":"Reviewed title (Ep. 1)","desc":"Sponsor\n\nFirst line\nSecond line","date_recorded":"2026-12-14T14:00:00Z","speaker":44,"category":5,"schedule_publish":null,"isTAThumbnail":true,"isJAThumbnail":false})
+        json!({"title":"Reviewed title (Ep. 1)","desc":"Sponsor\n\nFirst line\nSecond line","speaker":44,"category":102,"schedule_publish":null,"isTAThumbnail":true,"isJAThumbnail":false})
     }
     fn publish_expected() -> Value {
         json!({"lectureId":22,"shouldApplyWatermark":true,"shouldBeHd":false,"shouldSkipIntro":false})
@@ -653,7 +704,7 @@ mod readiness_tests {
         e.title = "Title".into();
         assert!(torah_snapshot(&e, &s)
             .unwrap_err()
-            .contains("speaker/category"));
+            .contains("speaker and topic"));
     }
     #[test]
     fn old_browser_episode_records_load_without_submission_field() {
@@ -661,7 +712,11 @@ mod readiness_tests {
         let e = Episode::new("qa", None, &s.timezone).unwrap();
         let mut value = serde_json::to_value(&e).unwrap();
         value.as_object_mut().unwrap().remove("torahSubmission");
+        value.as_object_mut().unwrap().remove("torahCategory");
+        value.as_object_mut().unwrap().remove("torahSubcategory");
         let decoded: Episode = serde_json::from_value(value).unwrap();
         assert!(decoded.torah_submission.is_none());
+        assert!(decoded.torah_category.is_none());
+        assert!(decoded.torah_subcategory.is_none());
     }
 }

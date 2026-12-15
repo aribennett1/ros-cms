@@ -4,6 +4,8 @@ import type { EpisodeView } from "./types/EpisodeView";
 import type { Settings as RawSettings } from "./types/Settings";
 import type { Series } from "./types/Series";
 import type { Operation } from "./types/Operation";
+import type { TorahConfig } from "./types/TorahConfig";
+import torahTopics from "./data/torah-topics.json";
 type Settings = Omit<RawSettings, "series"> & {
   series: Record<string, Series>;
 };
@@ -226,7 +228,7 @@ function editor() {
     return dashboard();
   }
   const d = derived(e, state.settings);
-  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}${input("Date recorded (optional)", "recordedDate", e.recordedDate || "", "date")}${input("Time recorded (optional)", "recordedTime", e.recordedTime || "", "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace duplication plan</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work from this workspace. Uploaded media, remote posts, and source files are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
+  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace duplication plan</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work from this workspace. Uploaded media, remote posts, and source files are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="torah-topic-fields">${torahEpisodeTopics(e)}</div><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
 }
 function schedulePreview(e) {
   try {
@@ -310,9 +312,91 @@ function safeLink(url) {
   }
   return `<a class="url" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)} ↗</a>`;
 }
+const defaultTorahConfig: TorahConfig = {
+  speaker: 0,
+  category: 0,
+  subcategory: null,
+  language: 1,
+  projects: [1],
+  shouldApplyWatermark: true,
+  shouldBeHd: false,
+  shouldSkipIntro: false,
+};
+function readTorahConfig(series: string): TorahConfig {
+  const raw = state.settings.series[series].torahConfig.trim();
+  const value = raw ? JSON.parse(raw) : {};
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Torah Anytime configuration must be a JSON object.");
+  return { ...defaultTorahConfig, ...value };
+}
+function topicName(id: number | null | undefined) {
+  return (
+    torahTopics.find((t) => t.id === id)?.name ||
+    (id ? `Saved topic #${id} (not in catalog)` : "Not selected")
+  );
+}
+function subtopicName(topic: number, sub: number | null | undefined) {
+  return (
+    torahTopics.find((t) => t.id === topic)?.subtopics.find((s) => s.id === sub)
+      ?.name || (sub ? `Saved subtopic #${sub} (not in catalog)` : "None")
+  );
+}
+function taxonomyOptions(
+  items: { id: number; name: string }[],
+  selected: number | null,
+  placeholder: string,
+) {
+  return `<option value="" ${selected ? "" : "selected"}>${esc(placeholder)}</option>${selected && !items.some((t) => t.id === selected) ? `<option value="${selected}" selected>Saved ID #${selected} — choose a current value</option>` : ""}${[
+    ...items,
+  ]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(
+      (t) =>
+        `<option value="${t.id}" ${t.id === selected ? "selected" : ""}>${esc(t.name)}</option>`,
+    )
+    .join("")}`;
+}
+function torahEpisodeTopics(e: EpisodeView) {
+  let defaults: TorahConfig;
+  try {
+    defaults = readTorahConfig(e.series);
+  } catch {
+    return "<p>Fix the Torah Anytime configuration JSON in Settings to select a topic.</p>";
+  }
+  const inherited = e.torahCategory == null;
+  const category = e.torahCategory ?? defaults.category;
+  const subcategory = inherited ? defaults.subcategory : e.torahSubcategory;
+  const children = torahTopics.find((t) => t.id === category)?.subtopics || [];
+  return `<label class="field"><span>Torah Anytime topic</span><select aria-label="Torah Anytime topic" data-torah-topic>${taxonomyOptions(torahTopics, e.torahCategory ?? null, `Use series default — ${topicName(defaults.category)}`)}</select></label><label class="field"><span>Torah Anytime subtopic</span><select aria-label="Torah Anytime subtopic" data-torah-subtopic ${inherited || !children.length ? "disabled" : ""}>${inherited ? `<option>${esc(subtopicName(category, subcategory))} (series default)</option>` : taxonomyOptions(children, subcategory ?? null, children.length ? "No subtopic" : "No subtopics for this topic")}</select></label><p>Select a topic to override the series default for this episode. Topic changes clear the previous subtopic. Submission saves the reviewed IDs in its immutable snapshot.</p>`;
+}
+function torahDefaults(series: string) {
+  let config: TorahConfig;
+  try {
+    config = readTorahConfig(series);
+  } catch {
+    return `<div id="torah-defaults-${esc(series)}"><p>Fix the advanced Torah Anytime JSON below to edit its topic defaults.</p></div>`;
+  }
+  const children =
+    torahTopics.find((t) => t.id === config.category)?.subtopics || [];
+  return `<div class="field full" id="torah-defaults-${esc(series)}"><h3>Torah Anytime defaults</h3><label class="field"><span>Default topic</span><select data-torah-default-topic data-series="${esc(series)}">${taxonomyOptions(torahTopics, config.category || null, "Choose a topic")}</select></label><label class="field"><span>Default subtopic</span><select data-torah-default-subtopic data-series="${esc(series)}" ${!children.length ? "disabled" : ""}>${taxonomyOptions(children, config.subcategory, children.length ? "No subtopic" : "No subtopics for this topic")}</select></label><label class="field"><span>Torah Anytime speaker ID</span><input type="number" min="1" data-torah-default-field="speaker" data-series="${esc(series)}" value="${config.speaker || ""}"></label><label class="field"><span>Torah Anytime language ID</span><input type="number" min="1" data-torah-default-field="language" data-series="${esc(series)}" value="${config.language}"></label></div>`;
+}
 function torahPreview(e: EpisodeView) {
   const preview = e.torah;
   const reviewed = e.torahSubmission?.snapshot;
+  let config: TorahConfig | undefined;
+  try {
+    config = reviewed?.config || {
+      ...readTorahConfig(e.series),
+      ...(e.torahCategory == null
+        ? {}
+        : {
+            category: e.torahCategory,
+            subcategory: e.torahSubcategory ?? null,
+          }),
+    };
+  } catch {
+    /* Readiness preview explains missing configuration. */
+  }
   const shown = reviewed
     ? {
         title: reviewed.title,
@@ -320,16 +404,16 @@ function torahPreview(e: EpisodeView) {
         publication: reviewed.publication,
       }
     : preview;
-  return `<p>${reviewed ? "Authorized submission snapshot" : "Prepared for review"}</p><div class="preview">${esc(shown.title)}\n${esc(shown.description)}\n\n${shown.publication ? esc(shown.publication) : "No schedule set: submit for immediate processing"}</div><p>Ingestion: ${e.remote.torahUpload?.verified ? "Complete" : e.operations.torahIngest?.status || "Waiting for Drive video"}<br>Submission: ${esc(preview.stage)}${preview.lectureId ? "<br>Lecture ID: " + esc(preview.lectureId) : ""}</p>${preview.changedFields.length ? '<p class="danger-text">Changes after authorization: ' + esc(preview.changedFields.join(", ")) + ". No automatic resubmission.</p>" : ""}${preview.reasons.map((reason) => "<p>" + esc(reason) + "</p>").join("")}<button class="primary" data-action="submit-torah" ${preview.ready ? "" : "disabled"}>Submit to Torah Anytime</button><p>Only this action authorizes lecture creation and the final publish request. The reviewed metadata is saved at the time you click.</p><p>After successful submission, that staged Drive video is permanently deleted without going to Trash. Cleanup failures have a separate retry operation.</p>`;
+  return `<p>${reviewed ? "Authorized submission snapshot" : "Prepared for review"}</p>${config ? `<p>Topic: ${esc(topicName(config.category))}<br>Subtopic: ${esc(subtopicName(config.category, config.subcategory))}</p>` : ""}<div class="preview">${esc(shown.title)}\n${esc(shown.description)}\n\n${shown.publication ? esc(shown.publication) : "No schedule set: submit for immediate processing"}</div><p>Ingestion: ${e.remote.torahUpload?.verified ? "Complete" : e.operations.torahIngest?.status || "Waiting for Drive video"}<br>Submission: ${esc(preview.stage)}${preview.lectureId ? "<br>Lecture ID: " + esc(preview.lectureId) : ""}</p>${preview.changedFields.length ? '<p class="danger-text">Changes after authorization: ' + esc(preview.changedFields.join(", ")) + ". No automatic resubmission.</p>" : ""}${preview.reasons.map((reason) => "<p>" + esc(reason) + "</p>").join("")}<button class="primary" data-action="submit-torah" ${preview.ready ? "" : "disabled"}>Submit to Torah Anytime</button><p>Only this action authorizes lecture creation and the final publish request. The reviewed metadata is saved at the time you click.</p><p>After successful submission, that staged Drive video is permanently deleted without going to Trash. Cleanup failures have a separate retry operation.</p>`;
 }
 function settingsScreen() {
   const settings = state.settings;
-  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; 7.0 post creation and updates are still unfinished.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded is independent. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
+  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. Previous audio versions are retained until downstream references can be verified.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; 7.0 post creation and updates are still unfinished.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded uses the publication date and time. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
     SERIES,
   )
     .map(
       ([id, c]) =>
-        `<section class="card"><h2>${esc(c.name)}</h2><div class="fields">${settingInput("Backblaze bucket", id, "bucket", c.bucket)}${settingInput("Destination directory", id, "directory", c.directory)}${settingInput("Tracked URL prefix", id, "prefix", c.prefix, "full")}${settingInput("Squarespace collection ID", id, "collectionId", c.collectionId)}${settingInput("Squarespace template ID (optional override)", id, "templateId", c.templateId)}${settingInput("Videographer credit (main Squarespace blurb)", id, "videographerCredit", c.videographerCredit || "", "full")}${settingInput("YouTube playlist ID", id, "playlistId", c.playlistId)}${settingInput("Drive folder ID (series override)", id, "driveFolder", c.driveFolder)}<label class="field full"><span>Description template</span><textarea data-series="${id}" data-config="descriptionTemplate">${esc(c.descriptionTemplate)}</textarea><small>Placeholders: {title}, {number}, {parsha}, {year}.</small></label><label class="field full"><span>Torah Anytime configuration (JSON)</span><textarea data-series="${id}" data-config="torahConfig">${esc(c.torahConfig)}</textarea></label></div></section>`,
+        `<section class="card"><h2>${esc(c.name)}</h2><div class="fields">${settingInput("Backblaze bucket", id, "bucket", c.bucket)}${settingInput("Destination directory", id, "directory", c.directory)}${settingInput("Tracked URL prefix", id, "prefix", c.prefix, "full")}${settingInput("Squarespace collection ID", id, "collectionId", c.collectionId)}${settingInput("Squarespace template ID (optional override)", id, "templateId", c.templateId)}${settingInput("Videographer credit (main Squarespace blurb)", id, "videographerCredit", c.videographerCredit || "", "full")}${settingInput("YouTube playlist ID", id, "playlistId", c.playlistId)}${settingInput("Drive folder ID (series override)", id, "driveFolder", c.driveFolder)}<label class="field full"><span>Description template</span><textarea data-series="${id}" data-config="descriptionTemplate">${esc(c.descriptionTemplate)}</textarea><small>Placeholders: {title}, {number}, {parsha}, {year}.</small></label>${torahDefaults(id)}<label class="field full"><span>Advanced Torah Anytime configuration (JSON)</span><textarea data-series="${id}" data-config="torahConfig">${esc(c.torahConfig)}</textarea></label></div></section>`,
     )
     .join(
       "",
@@ -397,18 +481,21 @@ async function refresh(preserveInputs = false) {
 }
 let pendingSaves = Promise.resolve();
 function edit(field: string, value: string | null) {
-  const id = state.active;
-  if (!id) return;
   let typed: unknown = value;
   if (["number", "year"].includes(field))
     typed = value === "" ? null : Number(value);
+  saveEpisodePatch({ [field]: typed }, field);
+}
+function saveEpisodePatch(patch: Record<string, unknown>, field = "") {
+  const id = state.active;
+  if (!id) return;
   state.saved = false;
   document.querySelector("#save-indicator")!.textContent = "Saving…";
   pendingSaves = pendingSaves
     .then(async () => {
       const saved = await invoke<EpisodeView>("update_episode", {
         id,
-        patch: { [field]: typed },
+        patch,
       });
       const index = state.episodes.findIndex((e) => e.id === id);
       state.episodes[index] = saved;
@@ -429,6 +516,8 @@ function edit(field: string, value: string | null) {
       document.querySelector("#remote-links")!.innerHTML = remoteLinks(saved);
       document.querySelector("#squarespace-plan")!.innerHTML =
         squarespacePlan(saved);
+      document.querySelector("#torah-topic-fields")!.innerHTML =
+        torahEpisodeTopics(saved);
       document.querySelector("#submission-preview")!.innerHTML =
         torahPreview(saved);
       state.saved = true;
@@ -455,7 +544,15 @@ root.addEventListener("click", async (event) => {
   if (!button) return;
   event.preventDefault();
   const { action, id } = button.dataset;
+  if (button.hasAttribute("disabled")) return;
+  if (action === "submit-torah") button.setAttribute("disabled", "");
   try {
+    await pendingSettingsSaves;
+    if (
+      settingsSaveError &&
+      ["submit-torah", "connect", "test", "create"].includes(action || "")
+    )
+      throw new Error("Resolve the Settings save error before continuing.");
     if (action === "inspect-squarespace") {
       button.setAttribute("disabled", "");
       try {
@@ -533,7 +630,6 @@ root.addEventListener("click", async (event) => {
         notify("File selected. Background uploads are queued.");
       }
     } else if (action === "submit-torah") {
-      button.setAttribute("disabled", "");
       const episodeId = state.active;
       await pendingSaves;
       if (!state.saved)
@@ -695,6 +791,72 @@ root.addEventListener("submit", async (event) => {
     notify(String(error));
   }
 });
+let pendingSettingsSaves: Promise<void> = Promise.resolve();
+let settingsSaveError = "";
+function queueSettingsSave() {
+  const settings = structuredClone(state.settings);
+  pendingSettingsSaves = pendingSettingsSaves.then(async () => {
+    try {
+      await invoke<void>("save_settings", { settings });
+      settingsSaveError = "";
+    } catch (error) {
+      settingsSaveError = String(error);
+      notify(settingsSaveError);
+    }
+  });
+}
+root.addEventListener("change", (event) => {
+  const input = event.target as HTMLInputElement;
+  try {
+    if (input.matches("[data-torah-topic]")) {
+      const category = input.value ? Number(input.value) : null;
+      const episode = selected();
+      if (!episode) return;
+      document.querySelector("#torah-topic-fields")!.innerHTML =
+        torahEpisodeTopics({
+          ...episode,
+          torahCategory: category,
+          torahSubcategory: null,
+        });
+      saveEpisodePatch(
+        { torahCategory: category, torahSubcategory: null },
+        "torahCategory",
+      );
+    } else if (input.matches("[data-torah-subtopic]")) {
+      saveEpisodePatch(
+        { torahSubcategory: input.value ? Number(input.value) : null },
+        "torahSubcategory",
+      );
+    } else if (input.dataset.config === "torahConfig") {
+      const series = input.dataset.series!;
+      const wrapper = document.querySelector(`#torah-defaults-${series}`);
+      if (wrapper) wrapper.outerHTML = torahDefaults(series);
+    } else if (
+      input.matches(
+        "[data-torah-default-topic], [data-torah-default-subtopic], [data-torah-default-field]",
+      )
+    ) {
+      const series = input.dataset.series!;
+      const config = readTorahConfig(series);
+      if (input.matches("[data-torah-default-topic]")) {
+        config.category = Number(input.value);
+        config.subcategory = null;
+      } else if (input.matches("[data-torah-default-subtopic]"))
+        config.subcategory = input.value ? Number(input.value) : null;
+      else config[input.dataset.torahDefaultField!] = Number(input.value);
+      state.settings.series[series].torahConfig = JSON.stringify(config);
+      queueSettingsSave();
+      document.querySelector(`#torah-defaults-${series}`)!.outerHTML =
+        torahDefaults(series);
+      const advanced = document.querySelector<HTMLTextAreaElement>(
+        `[data-config="torahConfig"][data-series="${series}"]`,
+      );
+      if (advanced) advanced.value = state.settings.series[series].torahConfig;
+    }
+  } catch (error) {
+    notify(String(error));
+  }
+});
 root.addEventListener("input", (event) => {
   const input = event.target as HTMLInputElement;
   if (input.dataset.field) edit(input.dataset.field, input.value);
@@ -724,9 +886,7 @@ root.addEventListener("input", (event) => {
           unknown
         >
       )[input.dataset.config!] = input.value;
-    void invoke("save_settings", { settings: state.settings }).catch((error) =>
-      notify(String(error)),
-    );
+    queueSettingsSave();
   }
 });
 document.addEventListener("keydown", (event) => {

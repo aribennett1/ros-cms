@@ -179,6 +179,12 @@ pub struct Episode {
     pub sponsorship: String,
     #[serde(default)]
     pub show_notes: String,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub torah_category: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub torah_subcategory: Option<i64>,
     pub description_override: Option<String>,
     pub slug_override: Option<String>,
     pub created_at: String,
@@ -205,13 +211,15 @@ impl Episode {
             parsha: String::new(),
             year: chrono::Datelike::year(&Utc::now()),
             date: String::new(),
-            time: "20:00".into(),
+            time: "09:00".into(),
             timezone: timezone.into(),
             recorded_date: String::new(),
             recorded_time: String::new(),
             publish_at: None,
             sponsorship: String::new(),
             show_notes: String::new(),
+            torah_category: None,
+            torah_subcategory: None,
             description_override: None,
             slug_override: None,
             created_at: now.clone(),
@@ -445,10 +453,15 @@ mod tests {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 #[ts(export, export_to = "../../src/types/")]
 pub struct TorahConfig {
+    #[ts(type = "number")]
     pub speaker: i64,
+    #[ts(type = "number")]
     pub category: i64,
+    #[ts(type = "number | null")]
     pub subcategory: Option<i64>,
+    #[ts(type = "number")]
     pub language: i64,
+    #[ts(type = "number[]")]
     pub projects: Vec<i64>,
     pub should_apply_watermark: bool,
     pub should_be_hd: bool,
@@ -506,6 +519,18 @@ pub struct TorahPreview {
     pub lecture_id: Option<String>,
 }
 
+pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> {
+    let mut config: TorahConfig = serde_json::from_str(&s.series[&e.series].torah_config)
+        .map_err(|_| "Configure Torah Anytime speaker and topic defaults in Settings.")?;
+    if let Some(category) = e.torah_category {
+        config.category = category;
+        config.subcategory = e.torah_subcategory;
+    } else if e.torah_subcategory.is_some() {
+        return Err("Choose a topic before selecting a subtopic.".into());
+    }
+    crate::torah_topics::validate(config.category, config.subcategory)?;
+    Ok(config)
+}
 pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     if !s.series[&e.series].enabled.iter().any(|p| p == "torah") {
         return Err("Torah Anytime is disabled for this series.".into());
@@ -513,8 +538,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     if e.title.trim().is_empty() {
         return Err("Enter an episode title.".into());
     }
-    let config: TorahConfig = serde_json::from_str(&s.series[&e.series].torah_config)
-        .map_err(|_| "Configure Torah Anytime speaker/category JSON in Settings.")?;
+    let config = effective_torah_config(e, s)?;
     if config.speaker <= 0
         || config.category <= 0
         || config.language <= 0
@@ -563,10 +587,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     if thumb.id.is_empty() {
         return Err("The Drive thumbnail has no remote identifier.".into());
     }
-    let recorded_at = publication(&e.recorded_date, &e.recorded_time, &e.timezone)?;
-    if e.recorded_date.is_empty() != e.recorded_time.is_empty() {
-        return Err("Set both recorded date and recorded time, or leave both empty.".into());
-    }
+    let recorded_at = publication(&e.date, &e.time, &e.timezone)?;
     let d = derive(e, s);
     Ok(TorahSnapshot {
         title: d.title,
@@ -607,17 +628,11 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
             ),
             (
                 "recorded time",
-                publication(&e.recorded_date, &e.recorded_time, &e.timezone)
-                    .ok()
-                    .flatten()
-                    != old.recorded_at,
+                publication(&e.date, &e.time, &e.timezone).ok().flatten() != old.recorded_at,
             ),
             (
                 "configuration",
-                serde_json::from_str::<TorahConfig>(&s.series[&e.series].torah_config)
-                    .ok()
-                    .as_ref()
-                    != Some(&old.config),
+                effective_torah_config(e, s).ok().as_ref() != Some(&old.config),
             ),
         ] {
             if changed {

@@ -76,3 +76,5 @@ These use isolated headless profiles and local fixtures, without real Google/Squ
 The episode editor supports **Remove from this Mac…** to remove local records and queued jobs while retaining remote uploads and source media. Settings offers an **encrypted credential file** unlocked once per app session. See [setup.md](setup.md).
 
 Full show notes/video descriptions and the short Squarespace sponsorship blurb are separate. Squarespace's duplication rules, collection IDs, preserved footer, preview, and read-only template inspector are documented in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). Remote draft duplication and saving remain unfinished.
+
+Torah Anytime now has linked topic/subtopic dropdowns for series defaults and per-episode overrides. The bundled TAT Scraper catalog supplies the IDs; the backend validates parent/child relationships and freezes the reviewed selection when submitting. See [setup.md](setup.md#4-torah-anytime--automatic-ingestion-and-explicit-submission).

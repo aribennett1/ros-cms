@@ -5,6 +5,7 @@ mod integrations;
 mod jobs;
 mod storage;
 mod sync;
+mod torah_topics;
 mod vault;
 use domain::*;
 use serde_json::Value;
@@ -81,10 +82,10 @@ fn update_episode(
                 "date",
                 "time",
                 "timezone",
-                "recordedDate",
-                "recordedTime",
                 "sponsorship",
                 "showNotes",
+                "torahCategory",
+                "torahSubcategory",
                 "descriptionOverride",
                 "slugOverride",
             ]
@@ -94,8 +95,16 @@ fn update_episode(
             }
             raw[key] = value.clone();
         }
+        if fields.contains_key("torahCategory") && !fields.contains_key("torahSubcategory") {
+            raw["torahSubcategory"] = Value::Null;
+        }
         let mut updated: Episode =
             serde_json::from_value(raw).map_err(|_| "Invalid episode field value")?;
+        if let Some(topic) = updated.torah_category {
+            torah_topics::validate(topic, updated.torah_subcategory)?;
+        } else if updated.torah_subcategory.is_some() {
+            return Err("Choose a topic before selecting a subtopic.".into());
+        }
         if updated.number == Some(0) {
             return Err("Episode numbers must be positive".into());
         }
@@ -104,6 +113,8 @@ fn update_episode(
         }
         updated.publish_at =
             publication(&updated.date, &updated.time, &updated.timezone).unwrap_or(None);
+        updated.recorded_date = updated.date.clone();
+        updated.recorded_time = updated.time.clone();
         updated.updated_at = chrono::Utc::now().to_rfc3339();
         updated.revision += 1;
         *e = updated;

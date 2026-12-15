@@ -19,7 +19,8 @@ async function fixture(page, encryptedFile = true) {
             templateId: "",
             playlistId: "",
             driveFolder: "",
-            torahConfig: "",
+            torahConfig:
+              '{"speaker":44,"category":102,"language":1,"projects":[1,9],"shouldBeHd":true}',
             sponsorship: id === "main",
             enabled: [],
           },
@@ -48,6 +49,8 @@ async function fixture(page, encryptedFile = true) {
           recordedTime: "",
           publishAt: null,
           sponsorship: "Sponsor",
+          torahCategory: null,
+          torahSubcategory: null,
           showNotes: "Video-only notes",
           descriptionOverride: null,
           slugOverride: null,
@@ -88,6 +91,10 @@ async function fixture(page, encryptedFile = true) {
           invoke: async (command, args) => {
             calls.push({ command, args });
             if (command === "plugin:event|listen") return callbackId;
+            if (command === "save_settings") {
+              Object.assign(settings, structuredClone(args.settings));
+              return;
+            }
             if (command === "get_settings") return structuredClone(settings);
             if (command === "list_episodes") return structuredClone(episodes);
             if (command === "credential_storage_status") return { ...storage };
@@ -201,4 +208,69 @@ test("vault creation does not request OS credential access", async ({
     ),
   );
   expect(call.args).toEqual({ password: "fixture master password" });
+});
+
+test("Torah Anytime topic changes clear stale subtopics and can return to series defaults", async ({
+  page,
+}) => {
+  await fixture(page, false);
+  await page.getByText("Local fixture", { exact: true }).click();
+  const topic = page.getByLabel("Torah Anytime topic", { exact: true });
+  const subtopic = page.getByLabel("Torah Anytime subtopic", { exact: true });
+  await expect(subtopic).toBeDisabled();
+  await topic.selectOption("8");
+  await expect(subtopic).toBeEnabled();
+  await expect(subtopic.locator('option[value="27"]')).toHaveText(
+    "Rosh Hashanah",
+  );
+  await subtopic.selectOption("27");
+  await expect(subtopic).toHaveValue("27");
+  await topic.selectOption("23");
+  await expect(subtopic).toHaveValue("");
+  await expect(subtopic.locator('option[value="27"]')).toHaveCount(0);
+  await topic.selectOption("102");
+  await expect(subtopic).toBeDisabled();
+  await topic.selectOption("");
+  await expect(topic).toHaveValue("");
+  const patches = await page.evaluate(() =>
+    window["__workspaceCalls"]
+      .filter((c) => c.command === "update_episode")
+      .map((c) => c.args.patch),
+  );
+  expect(patches).toContainEqual({ torahCategory: 8, torahSubcategory: null });
+  expect(patches).toContainEqual({ torahSubcategory: 27 });
+  expect(patches).toContainEqual({ torahCategory: 23, torahSubcategory: null });
+  expect(patches.at(-1)).toEqual({
+    torahCategory: null,
+    torahSubcategory: null,
+  });
+});
+test("Torah Anytime default selectors preserve unrelated configuration and clear the old subtopic", async ({
+  page,
+}) => {
+  await fixture(page, false);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const topic = page.locator('[data-torah-default-topic][data-series="main"]');
+  const subtopic = page.locator(
+    '[data-torah-default-subtopic][data-series="main"]',
+  );
+  await topic.selectOption("8");
+  await subtopic.selectOption("27");
+  await topic.selectOption("102");
+  await expect(subtopic).toBeDisabled();
+  const config = await page
+    .locator('[data-config="torahConfig"][data-series="main"]')
+    .inputValue();
+  expect(JSON.parse(config)).toMatchObject({
+    speaker: 44,
+    category: 102,
+    subcategory: null,
+    projects: [1, 9],
+    shouldBeHd: true,
+  });
+  await expect(
+    page.locator(
+      '#torah-defaults-main input[data-torah-default-field="speaker"]',
+    ),
+  ).toHaveValue("44");
 });
