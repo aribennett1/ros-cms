@@ -388,6 +388,7 @@ mod tests {
                 verified: true,
                 shared: true,
                 identity: "video-version".into(),
+                episode_id: e.id.clone(),
                 ..Default::default()
             },
         );
@@ -468,6 +469,7 @@ mod tests {
             Some("22")
         );
         assert!(saved.submitted.is_some());
+        assert!(crate::sync::automatic_operations(&saved, &s).contains(&"driveVideoCleanup"));
         assert!(torah_preview(&saved, &s)
             .changed_fields
             .contains(&"title".into()));

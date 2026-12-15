@@ -94,6 +94,41 @@ pub struct Resource {
     pub published: bool,
     pub episode_id: String,
     pub previous: Vec<Resource>,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+impl Resource {
+    pub fn find(&self, id: &str) -> Option<&Self> {
+        if self.id == id {
+            Some(self)
+        } else {
+            self.previous.iter().find_map(|resource| resource.find(id))
+        }
+    }
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Self> {
+        if self.id == id {
+            Some(self)
+        } else {
+            self.previous
+                .iter_mut()
+                .find_map(|resource| resource.find_mut(id))
+        }
+    }
+}
+// The submitted snapshot, not the latest selected video, identifies the authorized cleanup target.
+pub fn submitted_drive_video(e: &Episode) -> Option<&Resource> {
+    let submission = e.torah_submission.as_ref()?;
+    if submission.stage != "Submitted"
+        || submission.submitted_at.is_none()
+        || submission.lecture_id.is_none()
+        || e.submitted.is_none()
+    {
+        return None;
+    }
+    e.remote
+        .get("driveVideo")?
+        .find(&submission.snapshot.drive_video_id)
+        .filter(|resource| resource.episode_id == e.id && !resource.id.is_empty())
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -459,7 +494,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     let video = e
         .remote
         .get("driveVideo")
-        .filter(|r| r.verified && r.shared)
+        .filter(|r| r.verified && r.shared && r.deleted_at.is_none())
         .ok_or("Wait for the Google Drive video and sharing verification.")?;
     if e.media
         .get("video")
@@ -514,8 +549,10 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
     let d = derive(e, s);
     let snapshot = torah_snapshot(e, s);
     let mut reasons = Vec::new();
-    if let Err(error) = &snapshot {
-        reasons.push(error.clone())
+    if e.torah_submission.is_none() {
+        if let Err(error) = &snapshot {
+            reasons.push(error.clone())
+        }
     }
     let mut changes = Vec::new();
     if let Some(submission) = &e.torah_submission {

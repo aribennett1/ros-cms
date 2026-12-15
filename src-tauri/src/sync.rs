@@ -11,6 +11,7 @@ use tauri::Emitter;
 fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
+        "driveVideoCleanup" => submitted_drive_video(e).map(|r| r.id.clone()),
         "driveVideoSharing" | "torahIngest" => e.remote.get("driveVideo").map(|r| r.id.clone()),
         "torahSubmit" => torah_workflow::submission_fingerprint(e),
         "audio" => e.media.get("audio").map(|m| m.identity.clone()),
@@ -42,6 +43,9 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
 }
 pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static str> {
     let mut ops = vec![];
+    if submitted_drive_video(e).is_some_and(|resource| resource.deleted_at.is_none()) {
+        ops.push("driveVideoCleanup");
+    }
     let enabled = &s.series[&e.series].enabled;
     for (op, kind, platform) in [
         ("audio", "audio", "backblaze"),
@@ -77,7 +81,11 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
         }
     }
     if enabled.iter().any(|p| p == "torah") {
-        if let Some(video) = e.remote.get("driveVideo").filter(|r| r.verified) {
+        if let Some(video) = e
+            .remote
+            .get("driveVideo")
+            .filter(|r| r.verified && r.deleted_at.is_none())
+        {
             if !video.shared {
                 ops.push("driveVideoSharing");
             } else if !e
@@ -160,7 +168,11 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         if stale && job.state == "Completed" {
             op.status = "Changes pending".into();
         }
-        op.message = job.message.clone();
+        op.message = if job.operation == "driveVideoCleanup" && job.state == "Completed" {
+            "The submitted Drive video was permanently deleted without moving it to Trash.".into()
+        } else {
+            job.message.clone()
+        };
         op.progress = job.progress;
         op.fingerprint = job.fingerprint.clone();
         if job.state == "Completed" {
@@ -222,6 +234,7 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
                 Ok(())
             })?;
         }
+        "driveVideoCleanup" => google::cleanup_after_torah(&state, job, &e).await?,
         "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
         "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
         "torahSubmit" => torah_workflow::submit(&state.torah, &state.db, job, &e).await?,

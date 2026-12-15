@@ -583,3 +583,381 @@ pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
     })?;
     Ok(())
 }
+
+pub async fn cleanup_after_torah(state: &AppState, job: &mut Job, e: &Episode) -> Outcome<()> {
+    let resource=submitted_drive_video(e).ok_or_else(||Failure::permanent("Drive cleanup requires a confirmed Torah Anytime submission and its matching video record."))?;
+    if resource.deleted_at.is_some() {
+        return Ok(());
+    }
+    let access = token(state, "drive").await?;
+    cleanup_drive_video(
+        &state.http,
+        &access,
+        "https://www.googleapis.com/drive/v3",
+        &state.db,
+        job,
+        e,
+    )
+    .await
+}
+
+async fn cleanup_drive_video(
+    http: &reqwest::Client,
+    access: &str,
+    api: &str,
+    db: &crate::storage::Database,
+    job: &mut Job,
+    e: &Episode,
+) -> Outcome<()> {
+    let resource=submitted_drive_video(e).ok_or_else(||Failure::permanent("Drive cleanup requires a confirmed Torah Anytime submission and its matching video record."))?;
+    if resource.deleted_at.is_some() {
+        return Ok(());
+    }
+    let file_id = resource.id.clone();
+    if job.operation != "driveVideoCleanup" || job.fingerprint != file_id {
+        return Err(Failure::permanent(
+            "Cleanup job does not match the submitted Drive video. No file was deleted.",
+        ));
+    }
+    let file_url = format!(
+        "{api}/files/{}?supportsAllDrives=true",
+        urlencoding::encode(&file_id)
+    );
+    let metadata = http
+        .get(format!("{file_url}&fields=id,mimeType,appProperties"))
+        .bearer_auth(access)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| {
+            Failure::transient(
+                "Could not verify the Drive cleanup target. Check connectivity and retry cleanup.",
+            )
+        })?;
+    let requested = job
+        .result
+        .as_ref()
+        .is_some_and(|v| v["deleteRequested"] == true && v["fileId"].as_str() == Some(&file_id));
+    if metadata.status() == reqwest::StatusCode::NOT_FOUND {
+        if requested {
+            return record_drive_video_deleted(db, &e.id, &file_id);
+        }
+        return Err(Failure::permanent("The submitted Drive video could not be found. Verify the connected Drive account and file access before retrying cleanup."));
+    }
+    let metadata = super::response(Ok(metadata)).await?;
+    let metadata: Value = metadata.json().await.map_err(|_| {
+        Failure::permanent("Drive returned invalid cleanup metadata. No file was deleted.")
+    })?;
+    if metadata["id"].as_str() != Some(&file_id)
+        || metadata["appProperties"]["episodeId"].as_str() != Some(&e.id)
+        || metadata["appProperties"]["kind"] != "video"
+        || !metadata["mimeType"]
+            .as_str()
+            .is_some_and(|mime| mime.starts_with("video/"))
+    {
+        return Err(Failure::permanent("Drive ownership/type metadata does not match this episode's staged video. No file was deleted."));
+    }
+    job.result = Some(json!({"fileId":file_id,"deleteRequested":true}));
+    db.save_job(job)?;
+    // files.delete permanently removes only this ID. Never empty the user's Trash.
+    let response=http.delete(&file_url).bearer_auth(access).timeout(std::time::Duration::from_secs(30)).send().await.map_err(|_|Failure::transient("Drive deletion response was interrupted. Retry cleanup to check the same file; the lecture will not be resubmitted."))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return record_drive_video_deleted(db, &e.id, &file_id);
+    }
+    super::response(Ok(response)).await?;
+    let checked=http.get(format!("{file_url}&fields=id")).bearer_auth(access).timeout(std::time::Duration::from_secs(30)).send().await.map_err(|_|Failure::transient("Drive deletion was accepted, but verification failed. Retry cleanup without resubmitting the lecture."))?;
+    if checked.status() != reqwest::StatusCode::NOT_FOUND {
+        super::response(Ok(checked)).await?;
+        return Err(Failure::transient("The Drive video is still accessible. Retry its cleanup operation; the lecture is already submitted."));
+    }
+    record_drive_video_deleted(db, &e.id, &file_id)
+}
+fn record_drive_video_deleted(
+    db: &crate::storage::Database,
+    episode_id: &str,
+    file_id: &str,
+) -> Outcome<()> {
+    db.update(episode_id, |e| {
+        let resource = e
+            .remote
+            .get_mut("driveVideo")
+            .and_then(|r| r.find_mut(file_id))
+            .ok_or("The deleted Drive video's local record is missing.")?;
+        resource.deleted_at = Some(Utc::now().to_rfc3339());
+        resource.shared = false;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use crate::{
+        integrations::torah_anytime::tests::{http_fixture, Reply},
+        storage::Database,
+    };
+    const META: &str = "/files/drive-video?supportsAllDrives=true&fields=id,mimeType,appProperties";
+    const FILE: &str = "/files/drive-video?supportsAllDrives=true";
+    const VERIFY: &str = "/files/drive-video?supportsAllDrives=true&fields=id";
+    fn reply(method: &'static str, path: &str, status: u16, body: Value) -> Reply {
+        Reply {
+            method,
+            path: path.into(),
+            status,
+            body: if status == 204 {
+                String::new()
+            } else {
+                body.to_string()
+            },
+            bearer: Some("fixture-token"),
+            expected: None,
+        }
+    }
+    fn metadata(e: &Episode) -> Value {
+        json!({"id":"drive-video","mimeType":"video/mp4","appProperties":{"episodeId":e.id,"kind":"video"}})
+    }
+    fn prepared() -> (tempfile::TempDir, Database, Episode, Job) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db")).unwrap();
+        let mut e = Episode::new("qa", None, "America/New_York").unwrap();
+        e.media.insert(
+            "video".into(),
+            Media {
+                identity: "selected-video".into(),
+                ..Default::default()
+            },
+        );
+        e.remote.insert(
+            "driveVideo".into(),
+            Resource {
+                id: "drive-video".into(),
+                identity: "selected-video".into(),
+                episode_id: e.id.clone(),
+                verified: true,
+                shared: true,
+                url: "https://drive.google.com/file/d/drive-video/view".into(),
+                ..Default::default()
+            },
+        );
+        e.remote.insert(
+            "driveThumbnail".into(),
+            Resource {
+                id: "drive-thumbnail".into(),
+                ..Default::default()
+            },
+        );
+        e.torah_submission = Some(TorahSubmission {
+            snapshot: TorahSnapshot {
+                title: "Submitted title".into(),
+                description: String::new(),
+                publication: None,
+                recorded_at: None,
+                timezone: e.timezone.clone(),
+                config: TorahConfig::default(),
+                upload_id: "7".into(),
+                drive_video_id: "drive-video".into(),
+                thumbnail: Media::default(),
+            },
+            stage: "Submitted".into(),
+            lecture_id: Some("22".into()),
+            requested_at: Utc::now().to_rfc3339(),
+            submitted_at: Some(Utc::now().to_rfc3339()),
+        });
+        e.submitted = Some(json!({"lectureId":"22"}));
+        db.insert(&e).unwrap();
+        db.queue(&e, "driveVideoCleanup", "drive-video".into())
+            .unwrap();
+        let job = db.claim().unwrap().unwrap();
+        (dir, db, e, job)
+    }
+    async fn cleanup(api: &str, db: &Database, job: &mut Job, e: &Episode) -> Outcome<()> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        cleanup_drive_video(&client, "fixture-token", api, db, job, e).await
+    }
+    #[tokio::test]
+    async fn permanently_deletes_only_submitted_video_then_prevents_reupload() {
+        let (_dir, db, e, mut job) = prepared();
+        let (api, server) = http_fixture(vec![
+            reply("GET", META, 200, metadata(&e)),
+            reply("DELETE", FILE, 204, Value::Null),
+            reply("GET", VERIFY, 404, json!({})),
+        ])
+        .await;
+        cleanup(&api, &db, &mut job, &e).await.unwrap();
+        let saved = db.get(&e.id).unwrap();
+        assert!(saved.remote["driveVideo"].deleted_at.is_some());
+        assert_eq!(saved.remote["driveThumbnail"].id, "drive-thumbnail");
+        assert!(saved.submitted.is_some());
+        assert_eq!(saved.torah_submission.as_ref().unwrap().stage, "Submitted");
+        let operations = crate::sync::automatic_operations(&saved, &Settings::default());
+        for operation in [
+            "driveVideo",
+            "driveVideoSharing",
+            "torahIngest",
+            "torahSubmit",
+            "driveVideoCleanup",
+        ] {
+            assert!(!operations.contains(&operation));
+        }
+        assert!(!torah_preview(&saved, &Settings::default())
+            .changed_fields
+            .contains(&"video".into()));
+        assert!(!torah_preview(&saved, &Settings::default())
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("Wait for")));
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn cannot_delete_before_final_publish_succeeds() {
+        let (_dir, db, mut e, mut job) = prepared();
+        let (api, server) = http_fixture(vec![]).await;
+        for stage in ["Authorized", "Lecture created", "Publishing"] {
+            e.torah_submission.as_mut().unwrap().stage = stage.into();
+            assert!(cleanup(&api, &db, &mut job, &e).await.is_err());
+            assert!(!crate::sync::automatic_operations(&e, &Settings::default())
+                .contains(&"driveVideoCleanup"));
+        }
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn deletes_snapshot_video_and_preserves_a_new_replacement() {
+        let (_dir, db, mut e, mut job) = prepared();
+        let old = e.remote["driveVideo"].clone();
+        e.remote.insert(
+            "driveVideo".into(),
+            Resource {
+                id: "replacement".into(),
+                identity: "new-video".into(),
+                episode_id: e.id.clone(),
+                verified: true,
+                shared: true,
+                previous: vec![old],
+                ..Default::default()
+            },
+        );
+        db.update(&e.id, |current| {
+            *current = e.clone();
+            Ok(())
+        })
+        .unwrap();
+        let (api, server) = http_fixture(vec![
+            reply("GET", META, 200, metadata(&e)),
+            reply("DELETE", FILE, 204, Value::Null),
+            reply("GET", VERIFY, 404, json!({})),
+        ])
+        .await;
+        cleanup(&api, &db, &mut job, &e).await.unwrap();
+        let saved = db.get(&e.id).unwrap();
+        assert_eq!(saved.remote["driveVideo"].id, "replacement");
+        assert!(saved.remote["driveVideo"].deleted_at.is_none());
+        assert!(saved.remote["driveVideo"].previous[0].deleted_at.is_some());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn retry_after_ambiguous_delete_recognizes_absent_file_without_resubmission() {
+        let (_dir, db, e, mut job) = prepared();
+        let (api, server) = http_fixture(vec![
+            reply("GET", META, 200, metadata(&e)),
+            reply("DELETE", FILE, 503, json!({})),
+            reply("GET", META, 404, json!({})),
+        ])
+        .await;
+        let error = cleanup(&api, &db, &mut job, &e).await.unwrap_err();
+        assert!(error.retryable);
+        crate::jobs::complete(&mut job, Err(error));
+        job.next_attempt = 0;
+        db.save_job(&job).unwrap();
+        let mut resumed = db.claim().unwrap().unwrap();
+        assert_eq!(resumed.operation, "driveVideoCleanup");
+        assert!(resumed.result.as_ref().unwrap()["deleteRequested"]
+            .as_bool()
+            .unwrap());
+        cleanup(&api, &db, &mut resumed, &db.get(&e.id).unwrap())
+            .await
+            .unwrap();
+        assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+            .deleted_at
+            .is_some());
+        assert!(db.get(&e.id).unwrap().submitted.is_some());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn refuses_unrelated_or_nonvideo_file_even_if_id_matches() {
+        for mismatch in ["episode", "kind", "folder"] {
+            let (_dir, db, e, mut job) = prepared();
+            let mut remote = metadata(&e);
+            match mismatch {
+                "episode" => remote["appProperties"]["episodeId"] = json!("different-episode"),
+                "kind" => remote["appProperties"]["kind"] = json!("thumbnail"),
+                _ => remote["mimeType"] = json!("application/vnd.google-apps.folder"),
+            }
+            let (api, server) = http_fixture(vec![reply("GET", META, 200, remote)]).await;
+            assert!(cleanup(&api, &db, &mut job, &e)
+                .await
+                .unwrap_err()
+                .message
+                .contains("No file was deleted"));
+            assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+                .deleted_at
+                .is_none());
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn deletion_failure_preserves_successful_submission_and_can_be_retried_alone() {
+        let (_dir, db, e, mut job) = prepared();
+        let (api, server) = http_fixture(vec![
+            reply("GET", META, 200, metadata(&e)),
+            reply("DELETE", FILE, 403, json!({})),
+        ])
+        .await;
+        let error = cleanup(&api, &db, &mut job, &e).await.unwrap_err();
+        assert!(!error.retryable);
+        crate::jobs::complete(&mut job, Err(error));
+        db.save_job(&job).unwrap();
+        assert_eq!(
+            db.get(&e.id).unwrap().torah_submission.unwrap().stage,
+            "Submitted"
+        );
+        db.retry(&e.id, "driveVideoCleanup").unwrap();
+        assert_eq!(db.claim().unwrap().unwrap().operation, "driveVideoCleanup");
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn already_recorded_deleted_video_does_not_send_another_request() {
+        let (_dir, db, e, mut job) = prepared();
+        record_drive_video_deleted(&db, &e.id, "drive-video").unwrap();
+        let (api, server) = http_fixture(vec![]).await;
+        cleanup(&api, &db, &mut job, &db.get(&e.id).unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn missing_file_before_first_delete_requires_account_review() {
+        let (_dir, db, e, mut job) = prepared();
+        let (api, server) = http_fixture(vec![reply("GET", META, 404, json!({}))]).await;
+        assert!(cleanup(&api, &db, &mut job, &e)
+            .await
+            .unwrap_err()
+            .message
+            .contains("connected Drive account"));
+        assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+            .deleted_at
+            .is_none());
+        server.await.unwrap();
+    }
+    #[test]
+    fn legacy_resource_without_deletion_field_still_loads() {
+        let resource = Resource::default();
+        let mut value = serde_json::to_value(resource).unwrap();
+        value.as_object_mut().unwrap().remove("deletedAt");
+        let decoded: Resource = serde_json::from_value(value).unwrap();
+        assert!(decoded.deleted_at.is_none());
+    }
+}

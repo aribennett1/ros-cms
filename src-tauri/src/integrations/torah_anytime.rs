@@ -285,6 +285,23 @@ pub(crate) mod tests {
         Arc<MemoryVault>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (api, server) = http_fixture(replies).await;
+        let vault = Arc::new(MemoryVault::default());
+        vault
+            .write("torah-email", "fixture@example.invalid")
+            .unwrap();
+        vault.write("torah-password", "fixture-password").unwrap();
+        let mut adapter = TorahAnytime::new(
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            vault.clone(),
+        );
+        adapter.api = api;
+        (Arc::new(adapter), vault, server)
+    }
+    pub(crate) async fn http_fixture(replies: Vec<Reply>) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -322,6 +339,9 @@ pub(crate) mod tests {
                         .to_lowercase()
                         .contains(&format!("authorization: bearer {bearer}")));
                 }
+                if reply.method == "DELETE" {
+                    assert_eq!(length, 0, "DELETE must have an empty body");
+                }
                 if let Some(expected) = reply.expected {
                     let payload: Value =
                         serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
@@ -340,20 +360,7 @@ pub(crate) mod tests {
                 socket.write_all(format!("HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.status,reply.body.len(),reply.body).as_bytes()).await.unwrap();
             }
         });
-        let vault = Arc::new(MemoryVault::default());
-        vault
-            .write("torah-email", "fixture@example.invalid")
-            .unwrap();
-        vault.write("torah-password", "fixture-password").unwrap();
-        let mut adapter = TorahAnytime::new(
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
-            vault.clone(),
-        );
-        adapter.api = api;
-        (Arc::new(adapter), vault, server)
+        (api, server)
     }
     #[tokio::test]
     async fn login_uses_script_contract_and_reuses_securely_saved_token() {

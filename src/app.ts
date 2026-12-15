@@ -19,6 +19,7 @@ const OP_NAMES: Record<string, string> = {
   torahIngest: "Torah Anytime ingestion",
   torahSubmit: "Torah Anytime submission",
   driveVideoSharing: "Drive video sharing",
+  driveVideoCleanup: "Drive video permanent deletion",
 };
 const derived = (episode: EpisodeView, _settings: Settings) => episode.computed;
 const root = document.querySelector<HTMLDivElement>("#app")!;
@@ -265,7 +266,10 @@ function remoteLinks(e) {
   ];
   return (
     links
-      .map(([name, url]) => `<div class="meta">${name}</div>${safeLink(url)}`)
+      .map(
+        ([name, url]) =>
+          `<div class="meta">${name}</div>${name === "Drive video" && e.remote.driveVideo?.deletedAt ? '<span class="url">Permanently deleted after Torah Anytime submission</span>' : safeLink(url)}`,
+      )
       .join("") +
     `<div class="meta">Audio size</div><span class="url">${e.media.audio ? e.media.audio.size.toLocaleString() + " bytes" : "No audio selected"}</span><div class="meta">Desired audio filename</div><span class="url">${esc(d.filename)}</span><div class="meta">Preview only · not yet uploaded</div><span class="url">${esc(d.suggestedAudioUrl)}</span>`
   );
@@ -290,7 +294,7 @@ function torahPreview(e: EpisodeView) {
         publication: reviewed.publication,
       }
     : preview;
-  return `<p>${reviewed ? "Authorized submission snapshot" : "Prepared for review"}</p><div class="preview">${esc(shown.title)}\n${esc(shown.description)}\n\n${shown.publication ? esc(shown.publication) : "No schedule set: submit for immediate processing"}</div><p>Ingestion: ${e.remote.torahUpload?.verified ? "Complete" : e.operations.torahIngest?.status || "Waiting for Drive video"}<br>Submission: ${esc(preview.stage)}${preview.lectureId ? "<br>Lecture ID: " + esc(preview.lectureId) : ""}</p>${preview.changedFields.length ? '<p class="danger-text">Changes after authorization: ' + esc(preview.changedFields.join(", ")) + ". No automatic resubmission.</p>" : ""}${preview.reasons.map((reason) => "<p>" + esc(reason) + "</p>").join("")}<button class="primary" data-action="submit-torah" ${preview.ready ? "" : "disabled"}>Submit to Torah Anytime</button><p>Only this action authorizes lecture creation and the final publish request. The reviewed metadata is saved at the time you click.</p>`;
+  return `<p>${reviewed ? "Authorized submission snapshot" : "Prepared for review"}</p><div class="preview">${esc(shown.title)}\n${esc(shown.description)}\n\n${shown.publication ? esc(shown.publication) : "No schedule set: submit for immediate processing"}</div><p>Ingestion: ${e.remote.torahUpload?.verified ? "Complete" : e.operations.torahIngest?.status || "Waiting for Drive video"}<br>Submission: ${esc(preview.stage)}${preview.lectureId ? "<br>Lecture ID: " + esc(preview.lectureId) : ""}</p>${preview.changedFields.length ? '<p class="danger-text">Changes after authorization: ' + esc(preview.changedFields.join(", ")) + ". No automatic resubmission.</p>" : ""}${preview.reasons.map((reason) => "<p>" + esc(reason) + "</p>").join("")}<button class="primary" data-action="submit-torah" ${preview.ready ? "" : "disabled"}>Submit to Torah Anytime</button><p>Only this action authorizes lecture creation and the final publish request. The reviewed metadata is saved at the time you click.</p><p>After successful submission, that staged Drive video is permanently deleted without going to Trash. Cleanup failures have a separate retry operation.</p>`;
 }
 function settingsScreen() {
   const settings = state.settings;
