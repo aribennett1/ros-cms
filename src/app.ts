@@ -351,7 +351,7 @@ function operations(e) {
 function remoteLinks(e) {
   const d = derived(e, state.settings);
   const links = [
-    ["Tracked audio", d.audioUrl],
+    ["Tracked audio", d.suggestedAudioUrl || d.audioUrl],
     ["YouTube", d.youtubeUrl],
     ["Squarespace post", e.remote.squarespace?.url],
     ["Drive video", e.remote.driveVideo?.url],
@@ -361,7 +361,7 @@ function remoteLinks(e) {
     links
       .map(
         ([name, url]) =>
-          `<div class="meta">${name}</div>${name === "Drive video" && e.remote.driveVideo?.deletedAt ? '<span class="url">Permanently deleted after Torah Anytime submission</span>' : safeLink(url)}`,
+          `<div class="meta">${name}</div>${name === "Drive video" && e.remote.driveVideo?.deletedAt ? '<span class="url">Permanently deleted after Torah Anytime submission</span>' : safeLink(url)}${name === "Tracked audio" && url && url !== d.audioUrl ? `<p class="meta">${d.audioUrl ? "Filename update pending. Currently uploaded audio:" : "Waiting for audio upload."}</p>${d.audioUrl ? safeLink(d.audioUrl) : ""}` : ""}`,
       )
       .join("") +
     (() => {

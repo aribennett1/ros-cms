@@ -560,6 +560,7 @@ td {
   background: transparent;
 }
 .upload {
+  cursor: pointer;
   border: 1px dashed #ccd7c0;
   border-radius: 7px;
   padding: 16px;
@@ -573,6 +574,21 @@ td {
   background: #f1f5eb;
   padding: 11px;
   color: #80986e;
+}
+.upload-thumbnail {
+  width: 96px;
+  height: 64px;
+  padding: 0;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.upload-thumbnail img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 .upload-text {
   flex: 1;
