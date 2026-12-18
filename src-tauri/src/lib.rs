@@ -83,14 +83,24 @@ async fn check_remote_status(
                 .await
         }
         "torahSubmit" => {
-            return integrations::torah_workflow::inspect_submission(
-                &state.torah,
-                &state.db,
-                &job,
-                &e,
-            )
-            .await
-            .map_err(|error| error.message)
+            let message =
+                integrations::torah_workflow::inspect_submission(&state.torah, &state.db, &job, &e)
+                    .await
+                    .map_err(|error| error.message)?;
+            state.db.update(&id, |latest| {
+                if latest.revision != e.revision {
+                    return Err("Episode changed during the check. Check again.".into());
+                }
+                let op = latest.operations.entry(operation.clone()).or_default();
+                // A saved lecture and schedule do not prove /publish was accepted.
+                if latest.submitted.is_none() {
+                    op.status = "Lecture saved".into();
+                    op.message = message.clone();
+                }
+                Ok(())
+            })?;
+            let _ = state.handle.emit("episode-changed", &id);
+            return Ok(message);
         }
         _ => return Err("This operation does not support a remote status check.".into()),
     };

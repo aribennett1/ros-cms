@@ -56,7 +56,7 @@ The planner automatically queues Drive video sharing for Torah Anytime, then ing
 
 `submit_torah` is an explicit Tauri command called only by the editor's Submit button. In one SQLite transaction it freezes the current metadata and authorizes/enqueues the final job. Duplicate authorizations are rejected. The final job checks the authorized upload, creates a lecture, persists its ID, then sends `/uploads/{uploadId}/publish`. Metadata changes afterward are shown as differences and never trigger another final submission. A rejected second call can be retried with the stored lecture ID; unknown write outcomes pause for review.
 
-For a requested schedule, `schedule_publish` is sent as canonical UTC and read back through `GET /admin/lectures/{id}` before the final call. This readback route and timestamp representation are not yet live-verified. If the request fails or the timestamp is absent/different, `/publish` is not called and the saved lecture ID is displayed for review. No schedule means explicit immediate-processing intent in the preview. A successful final HTTP response is recorded as Submitted, not as proof of scheduled/public publication.
+The dashboard HAR confirms scheduling uses `publish_by_date` as canonical UTC, and `date_recorded` is a local calendar date. The app reads `publish_by_date` through `GET /admin/lectures/{id}` before the final call. The form input name `schedule_publish` is not the API field. If the request fails or the timestamp is absent/different, `/publish` is not called and the saved lecture ID is displayed for review. No schedule means explicit immediate-processing intent in the preview. A successful final HTTP response is recorded as Submitted, not as proof of scheduled/public publication.
 
 Mocked-HTTP tests cover automatic ingestion before authorization, the two final calls only after authorization, frozen metadata during concurrent edits, duplicate-click prevention, saved-ID retry, uncertain creation, unverified schedule rejection, ingestion waiting without repeated POSTs, and restart recovery around each irreversible stage. No real lecture, upload, or public sharing permission was created by these tests.
 
@@ -133,5 +133,25 @@ infer published/processed status from a lecture's existence.
 Schedule comparisons use the same second. Squarespace layout checks normalize
 numeric JSON representations while retaining every field and array position;
 real differences report their exact field path. TorahAnytime series readback
-supports numeric/string IDs, ID objects, and lecture response envelopes. Missing
-or different series/schedule values still prevent a final processing call.
+supports numeric/string IDs, ID objects, and lecture response envelopes. An explicit different series ID or a missing/different requested schedule prevents
+a final processing call. Missing series fields alone do not: the live lecture
+endpoint omits those fields.
+
+## Dashboard HAR corrections (December 18, 2026)
+
+The supplied dashboard HAR updates existing lecture 500155 with `POST /admin/lectures`
+including its `id`, `series: 937`, `publish_by_date: 2026-12-22T14:00:00.000Z`, and
+`date_recorded: 2026-12-22`, then receives HTTP 200 from the upload's `/publish`.
+The replacement file is unrelated to the app's ingestion identity.
+
+New submissions use that schedule/date contract. Existing lectures are left for
+manual correction in the dashboard; no schedule repair or replacement-media flow
+was added. Final submission remains gated by the user's Submit action. Read-only
+checks report **Lecture saved**, not **Submitted**, unless the app has recorded an
+accepted processing request. No live submissions were made while implementing
+these corrections.
+
+Squarespace nested `body.layout.collectionId` and `contentItemId` references are
+preserved and excluded from readback equality. Top-level post and collection IDs,
+the entire remaining layout/content, thumbnail checkpoint, scheduled state, and
+publication time remain verified.

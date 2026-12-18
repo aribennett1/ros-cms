@@ -597,9 +597,19 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
     if crate::integrations::readback::numeric_id(&actual["workflowState"]) != Some(2) {
         return Err(Failure::permanent(format!("Squarespace post saved; schedule state unconfirmed (expected 2, received {}). The existing post is retained.", actual["workflowState"])));
     }
+    let mut expected_layout = expected["body"]["layout"].clone();
+    let mut actual_layout = actual["body"]["layout"].clone();
+    // These two server-owned template references do not identify the saved post.
+    // All top-level ownership fields and every content/layout field still match.
+    for layout in [&mut expected_layout, &mut actual_layout] {
+        if let Some(object) = layout.as_object_mut() {
+            object.remove("collectionId");
+            object.remove("contentItemId");
+        }
+    }
     if let Some(path) = crate::integrations::readback::first_difference(
-        &expected["body"]["layout"],
-        &actual["body"]["layout"],
+        &expected_layout,
+        &actual_layout,
         "body.layout",
     ) {
         return Err(Failure::permanent(format!("Squarespace post and schedule saved; content verification differs at {path}. Check remote status before retrying. The existing post is retained.")));
@@ -610,6 +620,21 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn template_layout_references_are_not_post_ownership_but_content_still_matches() {
+        let mut expected = fixture(true);
+        expected["workflowState"] = json!(2);
+        let mut actual = expected.clone();
+        actual["body"]["layout"]["collectionId"] = json!("template-collection");
+        actual["body"]["layout"]["contentItemId"] = json!("template-item");
+        assert!(verify_draft_readback(&expected, &actual).is_ok());
+        actual["collectionId"] = json!("wrong-collection");
+        assert!(verify_draft_readback(&expected, &actual).is_err());
+        actual["collectionId"] = expected["collectionId"].clone();
+        actual["body"]["layout"]["rows"][0]["columns"][0]["blocks"][0]["value"]["html"] =
+            json!("wrong embed");
+        assert!(verify_draft_readback(&expected, &actual).is_err());
+    }
     #[test]
     fn schedule_readback_normalizes_json_numbers_and_ignores_only_subsecond_differences() {
         let wanted = json!(1798812000000i64);

@@ -19,16 +19,10 @@ pub(super) fn main_draft(mut post: Value, source: &str, plan: &SquarespacePlan) 
             plan.collection_id
         ));
     }
-    let layout = post
-        .get_mut("body")
-        .and_then(|body| body.get_mut("layout"))
-        .filter(|layout| layout.is_object())
-        .ok_or("Unsupported Squarespace body layout")?;
-    if !same_json_string(&layout["collectionId"], &plan.collection_id) {
-        layout["collectionId"] = json!(&plan.collection_id);
-    }
-    if !same_json_string(&layout["contentItemId"], &id) {
-        layout["contentItemId"] = json!(&id);
+    // Squarespace retains template references in nested layout metadata.
+    // Ownership comes from the validated top-level post/collection IDs.
+    if !post["body"]["layout"].is_object() {
+        return Err("Unsupported Squarespace body layout".into());
     }
     if plan.video_id.len() != 11
         || !plan
@@ -351,10 +345,18 @@ mod tests {
         }
     }
     #[test]
-    fn repairs_duplicate_layout_still_pointing_at_template() {
+    fn preserves_server_owned_template_layout_references() {
         let mut post = fixture();
         post["body"]["layout"]["contentItemId"] = json!("222222222222222222222222");
-        assert!(main_draft(post, "222222222222222222222222", &plan()).is_ok());
+        let after = main_draft(post.clone(), "222222222222222222222222", &plan()).unwrap();
+        assert_eq!(
+            after["body"]["layout"]["contentItemId"],
+            post["body"]["layout"]["contentItemId"]
+        );
+        assert_eq!(
+            after["body"]["layout"]["collectionId"],
+            post["body"]["layout"]["collectionId"]
+        );
         let mut bad = fixture();
         bad["id"] = json!("222222222222222222222222");
         assert!(main_draft(bad, "222222222222222222222222", &plan()).is_err());

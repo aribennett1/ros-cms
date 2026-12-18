@@ -155,7 +155,7 @@ async fn write(
     db.save_job(job)?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let started = std::time::Instant::now();
-    db.record_sync(job, "api_request_started", json!({"requestId":request_id,"method":"POST","path":path,"requestFields":payload.as_object().map(|o|o.keys().collect::<Vec<_>>()),"uploadId":if job.operation == "torahSubmit" { payload.get("uploadId") } else { None },"lectureId":payload.get("lectureId"),"series":payload.get("series"),"category":payload.get("category"),"schedulePublish":payload.get("schedule_publish")}));
+    db.record_sync(job, "api_request_started", json!({"requestId":request_id,"method":"POST","path":path,"requestFields":payload.as_object().map(|o|o.keys().collect::<Vec<_>>()),"uploadId":if job.operation == "torahSubmit" { payload.get("uploadId") } else { None },"lectureId":payload.get("lectureId"),"series":payload.get("series"),"category":payload.get("category"),"schedulePublish":payload.get("publish_by_date")}));
     match adapter.post_api(path, payload, &token).await {
         Ok(response) => {
             db.record_sync(
@@ -388,7 +388,17 @@ async fn thumbnail_payload(media: &Media) -> Outcome<Value> {
 fn lecture_payload(submission: &TorahSubmission, thumbnail: Value) -> Value {
     let s = &submission.snapshot;
     let c = &s.config;
-    let mut payload = json!({"title":s.title,"desc":s.description,"title_rtl":false,"date_recorded":s.recorded_at.as_ref().unwrap_or(&submission.requested_at),"speaker":c.speaker,"language":c.language,"category":c.category,"projects":c.projects,"on_recent_list":true,"shouldSkipIntro":c.should_skip_intro,"shouldApplyWatermark":c.should_apply_watermark,"shouldBeHd":c.should_be_hd,"is_not_discoverable":false,"is_short":false,"FILE_photo":thumbnail,"isJAThumbnail":false,"isTAThumbnail":true});
+    let recorded = s.recorded_at.as_ref().unwrap_or(&submission.requested_at);
+    let recorded_date = chrono::DateTime::parse_from_rfc3339(recorded)
+        .ok()
+        .and_then(|dt| {
+            s.timezone
+                .parse::<chrono_tz::Tz>()
+                .ok()
+                .map(|zone| dt.with_timezone(&zone).format("%Y-%m-%d").to_string())
+        })
+        .unwrap_or_else(|| recorded.chars().take(10).collect());
+    let mut payload = json!({"title":s.title,"desc":s.description,"title_rtl":false,"date_recorded":recorded_date,"speaker":c.speaker,"language":c.language,"category":c.category,"projects":c.projects,"on_recent_list":true,"shouldSkipIntro":c.should_skip_intro,"shouldApplyWatermark":c.should_apply_watermark,"shouldBeHd":c.should_be_hd,"is_not_discoverable":false,"is_short":false,"FILE_photo":thumbnail,"isJAThumbnail":false,"isTAThumbnail":true});
     if let Some(series) = c.series {
         payload["series"] = json!(series);
     }
@@ -396,7 +406,7 @@ fn lecture_payload(submission: &TorahSubmission, thumbnail: Value) -> Value {
         payload["subcategory"] = json!(category);
     }
     if let Some(when) = &s.publication {
-        payload["schedule_publish"] = json!(when);
+        payload["publish_by_date"] = json!(when);
     }
     payload
 }
@@ -421,16 +431,29 @@ fn lecture_readback(remote: &Value) -> Value {
         "seriesValueType":match &record["series"] { Value::Null=>"null",Value::Array(_)=>"array",Value::Object(_)=>"object",Value::String(_)=>"string",Value::Number(_)=>"number",_=>"boolean" },
         "seriesObjectFields":record["series"].as_object().map(|o|o.keys().collect::<Vec<_>>()),
         "seriesArrayIds":record["series"].as_array().map(|a|a.iter().filter_map(super::readback::numeric_id).collect::<Vec<_>>()),
-        "schedulePublish":record["schedule_publish"].as_str()})
+        "schedulePublish":record["publish_by_date"].as_str()})
 }
 fn verify_lecture(submission: &TorahSubmission, remote: &Value) -> Outcome<()> {
+    if let Some(received) = id(&lecture_record(remote)["id"]) {
+        if submission
+            .lecture_id
+            .as_ref()
+            .is_some_and(|wanted| wanted != &received)
+        {
+            return Err(Failure::permanent(
+                "Torah Anytime returned a different lecture ID. /publish was not called.",
+            ));
+        }
+    }
     if let Some(wanted) = submission.snapshot.config.series {
-        if lecture_series(remote) != Some(wanted) {
+        // The dashboard's lecture endpoint omits series entirely. An explicit
+        // different ID is a mismatch; an absent field is not evidence of failure.
+        if lecture_series(remote).is_some_and(|actual| actual != wanted) {
             return Err(Failure::permanent(format!("Lecture {} created, but series verification is incomplete: requested {wanted}, returned {}. This app’s /publish was not called during this attempt. Check remote status, then retry the existing lecture.", submission.lecture_id.as_deref().unwrap_or(""), lecture_series(remote).map(|id|id.to_string()).unwrap_or_else(||"no recognized series ID".into()))));
         }
     }
     if let Some(wanted) = &submission.snapshot.publication {
-        if !lecture_record(remote)["schedule_publish"]
+        if !lecture_record(remote)["publish_by_date"]
             .as_str()
             .is_some_and(|actual| super::readback::same_instant(wanted, actual))
         {
@@ -471,7 +494,19 @@ pub async fn inspect_submission(
         db.record_sync(job, "upload_bucket_readback", json!({"requestedUploadId":submission.snapshot.upload_id,"matchingCount":matches.len(),"matches":matches}));
     }
     verify_lecture(submission, &remote)?;
-    Ok(format!("Lecture {lecture}: series and schedule confirmed. This read-only check does not establish whether video processing or publication has completed."))
+    let series_status = if submission.snapshot.config.series.is_none() {
+        "No series requested"
+    } else if lecture_series(&remote).is_some() {
+        "Series confirmed"
+    } else {
+        "Series was requested; this endpoint does not expose its saved assignment"
+    };
+    let publication_status = if submission.snapshot.publication.is_some() {
+        "saved publication time confirmed"
+    } else {
+        "saved lecture confirmed; no publication time requested"
+    };
+    Ok(format!("Lecture {lecture}: {publication_status}. {series_status}. This read-only check does not establish whether video processing has completed."))
 }
 pub async fn submit(
     adapter: &TorahAnytime,
@@ -736,7 +771,7 @@ mod tests {
         );
     }
     fn lecture_expected() -> Value {
-        json!({"title":"Reviewed title","desc":"Sponsor\n\nFirst line\nSecond line","speaker":44,"category":102,"schedule_publish":null,"isTAThumbnail":true,"isJAThumbnail":false})
+        json!({"title":"Reviewed title","desc":"Sponsor\n\nFirst line\nSecond line","speaker":44,"category":102,"publish_by_date":null,"isTAThumbnail":true,"isJAThumbnail":false})
     }
     fn publish_expected() -> Value {
         json!({"lectureId":22,"shouldApplyWatermark":true,"shouldBeHd":false,"shouldSkipIntro":false})
@@ -980,6 +1015,50 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test]
+    async fn new_scheduled_lecture_uses_publish_by_date_without_requiring_series_readback() {
+        let (_dir, db, mut e, mut settings) = prepared();
+        e.publish_at = Some("2099-12-22T14:00:00Z".into());
+        e.date = "2099-12-22".into();
+        e.time = "09:00".into();
+        e.timezone = "America/New_York".into();
+        db.update(&e.id, |saved| {
+            *saved = e.clone();
+            Ok(())
+        })
+        .unwrap();
+        settings.series.get_mut("main").unwrap().torah_config =
+            r#"{"speaker":256,"category":102,"series":937}"#.into();
+        let mut job = authorize(&db, &e, &settings);
+        let saved = db.get(&e.id).unwrap();
+        let payload = lecture_payload(saved.torah_submission.as_ref().unwrap(), json!({}));
+        assert!(payload.get("schedule_publish").is_none());
+        assert_eq!(payload["date_recorded"], "2099-12-22");
+        let (client, _, server) = fixture(vec![
+            login(r#"{"token":"fixture-token"}"#),
+            get("/uploads/7", json!({"upload_completed":true})),
+            post(
+                "/admin/lectures",
+                200,
+                json!({"id":22}),
+                json!({"series":937,"publish_by_date":"2099-12-22T14:00:00Z"}),
+            ),
+            get(
+                "/admin/lectures/22",
+                json!({"id":22,"publish_by_date":"2099-12-22T14:00:00.000Z"}),
+            ),
+            post(
+                "/uploads/7/publish",
+                200,
+                json!({"success":true}),
+                publish_expected(),
+            ),
+        ])
+        .await;
+        submit(&client, &db, &mut job, &saved).await.unwrap();
+        assert!(db.get(&e.id).unwrap().submitted.is_some());
+        server.await.unwrap();
+    }
+    #[tokio::test]
     async fn unverified_schedule_prevents_final_publish_call() {
         let (_dir, db, mut e, s) = prepared();
         db.update(&e.id, |e| {
@@ -990,12 +1069,12 @@ mod tests {
         .unwrap();
         e = db.get(&e.id).unwrap();
         let mut expected = lecture_expected();
-        expected["schedule_publish"] = json!(e.publish_at);
+        expected["publish_by_date"] = json!(e.publish_at);
         let (client, _, server) = fixture(vec![
             login(r#"{"token":"fixture-token"}"#),
             get("/uploads/7", json!({"upload_completed":true})),
             post("/admin/lectures", 200, json!({"id":22}), expected),
-            get("/admin/lectures/22", json!({"schedule_publish":null})),
+            get("/admin/lectures/22", json!({"publish_by_date":null})),
         ])
         .await;
         let mut job = authorize(&db, &e, &s);
@@ -1037,7 +1116,7 @@ mod tests {
         let result = inspect_submission(&client, &db, &job, &db.get(&e.id).unwrap())
             .await
             .unwrap();
-        assert!(result.contains("series and schedule confirmed"));
+        assert!(result.contains("saved lecture confirmed"));
         let saved = db.get(&e.id).unwrap();
         assert!(saved.submitted.is_none());
         assert_eq!(saved.torah_submission.unwrap().stage, "Lecture created");
@@ -1076,7 +1155,7 @@ mod tests {
                 post("/admin/lectures", 200, json!({"id":22}), expected),
                 get("/admin/lectures/22", json!({"series_id":actual})),
             ];
-            if super::super::readback::numeric_id(&actual) == Some(937) {
+            if actual.is_null() || super::super::readback::numeric_id(&actual) == Some(937) {
                 steps.push(post(
                     "/uploads/7/publish",
                     200,
@@ -1087,7 +1166,7 @@ mod tests {
             let (client, _, server) = fixture(steps).await;
             let mut job = authorize(&db, &e, &settings);
             let outcome = submit(&client, &db, &mut job, &db.get(&e.id).unwrap()).await;
-            if super::super::readback::numeric_id(&actual) == Some(937) {
+            if actual.is_null() || super::super::readback::numeric_id(&actual) == Some(937) {
                 outcome.unwrap();
             } else {
                 assert!(outcome
@@ -1117,7 +1196,7 @@ mod tests {
             );
             assert_eq!(
                 saved.submitted.is_some(),
-                super::super::readback::numeric_id(&actual) == Some(937)
+                actual.is_null() || super::super::readback::numeric_id(&actual) == Some(937)
             );
             server.await.unwrap();
         }
