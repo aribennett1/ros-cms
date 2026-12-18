@@ -531,7 +531,22 @@ pub fn default_torah_config(series: &str) -> TorahConfig {
     config
 }
 pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> {
-    let mut config: TorahConfig = serde_json::from_str(&s.series[&e.series].torah_config)
+    // Merge omitted fields with the same series defaults shown by the editor.
+    // Older saved configurations can predate the Q&A category default.
+    let raw = s.series[&e.series].torah_config.trim();
+    let saved: serde_json::Value = if raw.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(raw)
+            .map_err(|_| "Configure Torah Anytime speaker and topic defaults in Settings.")?
+    };
+    let fields = saved
+        .as_object()
+        .ok_or("Torah Anytime configuration must be a JSON object.")?;
+    let mut merged = serde_json::to_value(default_torah_config(&e.series))
+        .map_err(|_| "Cannot prepare Torah Anytime defaults")?;
+    merged.as_object_mut().unwrap().extend(fields.clone());
+    let mut config: TorahConfig = serde_json::from_value(merged)
         .map_err(|_| "Configure Torah Anytime speaker and topic defaults in Settings.")?;
     if let Some(category) = e.torah_category {
         config.category = category;
@@ -675,5 +690,24 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
             .torah_submission
             .as_ref()
             .and_then(|s| s.lecture_id.clone()),
+    }
+}
+
+#[cfg(test)]
+mod inherited_torah_defaults_tests {
+    use super::*;
+    #[test]
+    fn legacy_qa_config_uses_the_category_shown_in_the_editor() {
+        let mut s = Settings::default();
+        let mut e = Episode::new("qa", None, "UTC").unwrap();
+        for raw in ["", "{}", r#"{"speaker":256,"series":937}"#] {
+            s.series.get_mut("qa").unwrap().torah_config = raw.into();
+            assert_eq!(effective_torah_config(&e, &s).unwrap().category, 102);
+        }
+        e.torah_category = Some(8);
+        assert_eq!(effective_torah_config(&e, &s).unwrap().category, 8);
+        e.torah_category = None;
+        s.series.get_mut("qa").unwrap().torah_config = r#"{"category":0}"#.into();
+        assert!(effective_torah_config(&e, &s).is_err());
     }
 }

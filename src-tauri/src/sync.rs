@@ -104,6 +104,14 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
             }
         }
     }
+    if quiet
+        && enabled.iter().any(|p| p == "squarespace")
+        && crate::integrations::squarespace_plan::plan(e, s, &d)
+            .blockers
+            .is_empty()
+    {
+        ops.push("squarespace");
+    }
     ops
 }
 pub fn plan(state: &AppState, e: &Episode, s: &Settings) -> Result<()> {
@@ -277,7 +285,7 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
         "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
         "torahSubmit" => torah_workflow::submit(&state.torah, &state.db, job, &e).await?,
         "youtubeMetadata" => {
-            let confirmed = google::metadata(&state, &e).await?;
+            let confirmed = google::metadata(&state, &e, job).await?;
             job.result = Some(json!({"publishAt":confirmed}));
         }
         "youtubeThumbnail" => google::thumbnail(&state, &e).await?,
@@ -306,4 +314,43 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
         .handle
         .emit("job-completed", json!({"episodeId":e.id,"jobId":job.id}));
     Ok(())
+}
+
+#[cfg(test)]
+mod publishing_tests {
+    use super::*;
+    #[test]
+    fn squarespace_queues_when_ready_for_each_series_but_torah_requires_submit() {
+        let s = Settings::default();
+        for series in ["main", "qa", "parsha"] {
+            let mut e = Episode::new(series, Some(42), "UTC").unwrap();
+            e.title = "Ready episode".into();
+            e.publish_at = Some("2099-12-29T14:00:00Z".into());
+            e.updated_at = "2020-01-01T00:00:00Z".into();
+            assert!(!automatic_operations(&e, &s).contains(&"squarespace"));
+            for kind in ["audio", "thumbnail"] {
+                e.media.insert(
+                    kind.into(),
+                    Media {
+                        identity: kind.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            for kind in ["audio", "youtube"] {
+                e.remote.insert(
+                    kind.into(),
+                    Resource {
+                        id: "bbbbbbbbbbb".into(),
+                        identity: kind.into(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            let ops = automatic_operations(&e, &s);
+            assert!(ops.contains(&"squarespace"), "{series}");
+            assert!(!ops.contains(&"torahSubmit"));
+        }
+    }
 }

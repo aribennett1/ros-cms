@@ -124,6 +124,25 @@ fn previous_ingest_name(e: &Episode, drive_id: &str) -> String {
     let suffix = fingerprint(&(&e.id, drive_id));
     format!("{title}-{}.mp4", &suffix[..12])
 }
+async fn read(adapter: &TorahAnytime, db: &Database, job: &Job, path: &str) -> Outcome<Value> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    db.record_sync(
+        job,
+        "api_request_started",
+        json!({"requestId":request_id,"method":"GET","path":path}),
+    );
+    match adapter.read_api_with_status(path).await {
+        Ok((value, status)) => {
+            db.record_sync(job, "api_response", json!({"requestId":request_id,"method":"GET","path":path,"httpStatus":status,"durationMs":started.elapsed().as_millis() as u64,"responseFields":value.as_object().map(|o|o.keys().collect::<Vec<_>>()),"itemCount":value.as_array().map(Vec::len)}));
+            Ok(value)
+        }
+        Err(error) => {
+            db.record_sync(job, "api_request_failed", json!({"requestId":request_id,"method":"GET","path":path,"durationMs":started.elapsed().as_millis() as u64,"message":error.message,"ambiguous":error.ambiguous,"retryable":error.retryable}));
+            Err(error)
+        }
+    }
+}
 async fn write(
     adapter: &TorahAnytime,
     db: &Database,
@@ -134,9 +153,20 @@ async fn write(
     let token = adapter.bearer(None).await?; // Do not mark a request started until credentials exist.
     job.initiating = true;
     db.save_job(job)?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    db.record_sync(job, "api_request_started", json!({"requestId":request_id,"method":"POST","path":path,"requestFields":payload.as_object().map(|o|o.keys().collect::<Vec<_>>()),"uploadId":if job.operation == "torahSubmit" { payload.get("uploadId") } else { None },"lectureId":payload.get("lectureId"),"series":payload.get("series"),"category":payload.get("category"),"schedulePublish":payload.get("schedule_publish")}));
     match adapter.post_api(path, payload, &token).await {
-        Ok(response) => Ok(response),
+        Ok(response) => {
+            db.record_sync(
+                job,
+                "api_response",
+                json!({"requestId":request_id,"method":"POST","path":path,"httpStatus":response.status().as_u16(),"durationMs":started.elapsed().as_millis() as u64}),
+            );
+            Ok(response)
+        }
         Err(error) => {
+            db.record_sync(job, "api_request_failed", json!({"requestId":request_id,"method":"POST","path":path,"durationMs":started.elapsed().as_millis() as u64,"message":error.message,"ambiguous":error.ambiguous,"retryable":error.retryable}));
             if !error.ambiguous {
                 job.initiating = false;
                 db.save_job(job)?;
@@ -150,8 +180,13 @@ fn acknowledged(db: &Database, job: &mut Job) -> Outcome<()> {
     db.save_job(job)?;
     Ok(())
 }
-async fn matching_upload(adapter: &TorahAnytime, name: &str) -> Outcome<Option<Value>> {
-    let list = adapter.read_api("/uploads").await?;
+async fn matching_upload(
+    adapter: &TorahAnytime,
+    db: &Database,
+    job: &Job,
+    name: &str,
+) -> Outcome<Option<Value>> {
+    let list = read(adapter, db, job, "/uploads").await?;
     let matches: Vec<_> = list
         .as_array()
         .ok_or_else(|| Failure::permanent("Torah Anytime upload list was not an array."))?
@@ -204,7 +239,7 @@ pub async fn ingest(
         Some(json!({"id":id,"name":name}))
     } else {
         // One list read checks both current and legacy identities before any creation.
-        let list = adapter.read_api("/uploads").await?;
+        let list = read(adapter, db, job, "/uploads").await?;
         let uploads = list
             .as_array()
             .ok_or_else(|| Failure::permanent("Torah Anytime upload list was not an array."))?;
@@ -260,7 +295,7 @@ pub async fn ingest(
                 if !error.ambiguous {
                     return Err(error);
                 }
-                found = matching_upload(adapter, &name).await?;
+                found = matching_upload(adapter, db, job, &name).await?;
                 if found.is_none() {
                     return Err(error);
                 }
@@ -270,7 +305,7 @@ pub async fn ingest(
         }
     }
     if found.is_none() {
-        found = matching_upload(adapter, &name).await?;
+        found = matching_upload(adapter, db, job, &name).await?;
     }
     let Some(upload) = found else {
         return Err(Failure::waiting(
@@ -282,9 +317,13 @@ pub async fn ingest(
     })?;
     job.result = Some(json!({"name":name,"uploadId":upload_id,"requested":true}));
     acknowledged(db, job)?;
-    let status = adapter
-        .read_api(&format!("/uploads/{}", path_id(&upload_id)))
-        .await?;
+    let status = read(
+        adapter,
+        db,
+        job,
+        &format!("/uploads/{}", path_id(&upload_id)),
+    )
+    .await?;
     let ready = upload_completed(&status);
     db.record_sync(
         job,
@@ -361,6 +400,79 @@ fn lecture_payload(submission: &TorahSubmission, thumbnail: Value) -> Value {
     }
     payload
 }
+fn lecture_record(remote: &Value) -> &Value {
+    ["lecture", "data", "item"]
+        .iter()
+        .find_map(|key| remote.get(key).filter(|v| v.is_object()))
+        .unwrap_or(remote)
+}
+fn lecture_series(remote: &Value) -> Option<i64> {
+    let record = lecture_record(remote);
+    ["series_id", "series"]
+        .iter()
+        .find_map(|key| record.get(key).and_then(super::readback::numeric_id))
+}
+fn lecture_readback(remote: &Value) -> Value {
+    let record = lecture_record(remote);
+    json!({"responseFields":remote.as_object().map(|o|o.keys().collect::<Vec<_>>()),
+        "lectureFields":record.as_object().map(|o|o.keys().collect::<Vec<_>>()),
+        "seriesId":lecture_series(remote), "seriesFieldPresent":record.get("series").is_some(),
+        "seriesIdFieldPresent":record.get("series_id").is_some(),
+        "seriesValueType":match &record["series"] { Value::Null=>"null",Value::Array(_)=>"array",Value::Object(_)=>"object",Value::String(_)=>"string",Value::Number(_)=>"number",_=>"boolean" },
+        "seriesObjectFields":record["series"].as_object().map(|o|o.keys().collect::<Vec<_>>()),
+        "seriesArrayIds":record["series"].as_array().map(|a|a.iter().filter_map(super::readback::numeric_id).collect::<Vec<_>>()),
+        "schedulePublish":record["schedule_publish"].as_str()})
+}
+fn verify_lecture(submission: &TorahSubmission, remote: &Value) -> Outcome<()> {
+    if let Some(wanted) = submission.snapshot.config.series {
+        if lecture_series(remote) != Some(wanted) {
+            return Err(Failure::permanent(format!("Lecture {} created, but series verification is incomplete: requested {wanted}, returned {}. This app’s /publish was not called during this attempt. Check remote status, then retry the existing lecture.", submission.lecture_id.as_deref().unwrap_or(""), lecture_series(remote).map(|id|id.to_string()).unwrap_or_else(||"no recognized series ID".into()))));
+        }
+    }
+    if let Some(wanted) = &submission.snapshot.publication {
+        if !lecture_record(remote)["schedule_publish"]
+            .as_str()
+            .is_some_and(|actual| super::readback::same_instant(wanted, actual))
+        {
+            return Err(Failure::permanent("Lecture created, but native publication time could not be verified. /publish was not called. Review the saved lecture in Torah Anytime."));
+        }
+    }
+    Ok(())
+}
+pub async fn inspect_submission(
+    adapter: &TorahAnytime,
+    db: &Database,
+    job: &Job,
+    e: &Episode,
+) -> Outcome<String> {
+    let submission = e
+        .torah_submission
+        .as_ref()
+        .ok_or_else(|| Failure::permanent("No authorized Torah Anytime submission."))?;
+    let lecture = submission
+        .lecture_id
+        .as_ref()
+        .ok_or_else(|| Failure::permanent("No saved lecture ID."))?;
+    let remote = read(
+        adapter,
+        db,
+        job,
+        &format!("/admin/lectures/{}", path_id(lecture)),
+    )
+    .await?;
+    db.record_sync(job, "lecture_readback", json!({"method":"GET","path":format!("/admin/lectures/{lecture}"),"lectureId":lecture,"requestedSeries":submission.snapshot.config.series,"requestedPublication":submission.snapshot.publication,"response":lecture_readback(&remote)}));
+    // Listing is read-only. The submitted upload may have disappeared after processing;
+    // record matching remaining entries without treating absence as failed publication.
+    if let Ok(uploads) = read(adapter, db, job, "/uploads").await {
+        let name = mp4_name(&submission.snapshot.title);
+        let matches: Vec<Value> = uploads.as_array().into_iter().flatten()
+            .filter(|u| id(&u["id"]).as_deref() == Some(submission.snapshot.upload_id.as_str()) || u["name"].as_str() == Some(name.as_str()))
+            .map(|u| json!({"uploadId":id(&u["id"]),"uploadCompleted":u["upload_completed"],"lectureId":super::readback::numeric_id(&u["lecture_id"]).or_else(|| super::readback::numeric_id(&u["lectureId"])),"responseFields":u.as_object().map(|o|o.keys().collect::<Vec<_>>())})).collect();
+        db.record_sync(job, "upload_bucket_readback", json!({"requestedUploadId":submission.snapshot.upload_id,"matchingCount":matches.len(),"matches":matches}));
+    }
+    verify_lecture(submission, &remote)?;
+    Ok(format!("Lecture {lecture}: series and schedule confirmed. This read-only check does not establish whether video processing or publication has completed."))
+}
 pub async fn submit(
     adapter: &TorahAnytime,
     db: &Database,
@@ -382,9 +494,13 @@ pub async fn submit(
         return Err(Failure::uncertain("A final write may already have succeeded. Review the saved lecture/upload identifiers before retrying."));
     }
     let upload_id = &submission.snapshot.upload_id;
-    let upload = adapter
-        .read_api(&format!("/uploads/{}", path_id(upload_id)))
-        .await?;
+    let upload = read(
+        adapter,
+        db,
+        job,
+        &format!("/uploads/{}", path_id(upload_id)),
+    )
+    .await?;
     if !upload_completed(&upload) {
         return Err(Failure::waiting(
             "The authorized upload is not yet complete.",
@@ -404,6 +520,7 @@ pub async fn submit(
                 "Lecture creation returned no ID. Review Torah Anytime before retrying.",
             )
         })?;
+        db.record_sync(job, "lecture_created", json!({"method":"POST","path":"/admin/lectures","lectureId":lecture_id,"requestedSeries":submission.snapshot.config.series,"requestedPublication":submission.snapshot.publication,"response":lecture_readback(&response)}));
         submission.lecture_id = Some(lecture_id);
         submission.stage = "Lecture created".into();
         db.update(&e.id, |e| {
@@ -416,30 +533,17 @@ pub async fn submit(
         .lecture_id
         .as_ref()
         .expect("persisted lecture id");
-    if let Some(series) = submission.snapshot.config.series {
-        let remote = adapter
-            .read_api(&format!("/admin/lectures/{}", path_id(lecture_id)))
-            .await?;
-        let actual = remote
-            .get("series_id")
-            .or_else(|| remote.get("series"))
-            .and_then(|v| v.as_i64().or_else(|| v["id"].as_i64()));
-        if actual != Some(series) {
-            return Err(Failure::permanent("Lecture created, but the requested Torah Anytime series could not be verified. /publish was not called. Review the saved lecture before retrying."));
-        }
-    }
-    if let Some(when) = &submission.snapshot.publication {
-        // Do not send /publish if the server silently ignored the requested native schedule.
-        let remote = adapter
-            .read_api(&format!("/admin/lectures/{}", path_id(lecture_id)))
-            .await?;
-        let actual = remote["schedule_publish"]
-            .as_str()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
-        let wanted = chrono::DateTime::parse_from_rfc3339(when).ok();
-        if actual.is_none() || actual != wanted {
-            return Err(Failure::permanent("Lecture created, but native publication time could not be verified. /publish was not called. Review the saved lecture in Torah Anytime."));
-        }
+    if submission.snapshot.config.series.is_some() || submission.snapshot.publication.is_some() {
+        let remote = read(
+            adapter,
+            db,
+            job,
+            &format!("/admin/lectures/{}", path_id(lecture_id)),
+        )
+        .await?;
+        let summary = lecture_readback(&remote);
+        db.record_sync(job, "lecture_readback", json!({"method":"GET","path":format!("/admin/lectures/{lecture_id}"),"lectureId":lecture_id,"requestedSeries":submission.snapshot.config.series,"requestedPublication":submission.snapshot.publication,"response":summary}));
+        verify_lecture(&submission, &remote)?;
     }
     let c = &submission.snapshot.config;
     let payload = json!({"lectureId":wire_id(lecture_id),"shouldApplyWatermark":c.should_apply_watermark,"shouldBeHd":c.should_be_hd,"shouldSkipIntro":c.should_skip_intro});
@@ -448,7 +552,7 @@ pub async fn submit(
         e.torah_submission = Some(submission.clone());
         Ok(())
     })?;
-    write(
+    let response = write(
         adapter,
         db,
         job,
@@ -456,6 +560,13 @@ pub async fn submit(
         &payload,
     )
     .await?;
+    let http_status = response.status().as_u16();
+    let body = response.json::<Value>().await.ok();
+    db.record_sync(job, "processing_requested", json!({"uploadId":upload_id,"lectureId":lecture_id,"httpStatus":http_status,"responseFields":body.as_ref().and_then(Value::as_object).map(|o|o.keys().collect::<Vec<_>>()),"success":body.as_ref().and_then(|v|v["success"].as_bool())}));
+    if body.as_ref().is_some_and(|v| v["success"] == false) {
+        acknowledged(db, job)?;
+        return Err(Failure::permanent("Torah Anytime rejected video processing despite a successful HTTP response. The lecture and upload IDs were retained; check remote status before retrying."));
+    }
     submission.stage = "Submitted".into();
     submission.submitted_at = Some(Utc::now().to_rfc3339());
     db.update(&e.id,|e|{e.submitted=Some(json!({"snapshot":submission.snapshot,"lectureId":lecture_id,"submittedAt":submission.submitted_at}));e.torah_submission=Some(submission.clone());Ok(())})?;
@@ -905,8 +1016,54 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test]
+    async fn inspection_only_reads_existing_lecture_and_logs_matching_bucket_entries() {
+        let (_dir, db, e, mut settings) = prepared();
+        settings.series.get_mut("main").unwrap().torah_config =
+            r#"{"speaker":256,"category":102,"series":937}"#.into();
+        let job = authorize(&db, &e, &settings);
+        db.update(&e.id, |e| {
+            let sub = e.torah_submission.as_mut().unwrap();
+            sub.lecture_id = Some("22".into());
+            sub.stage = "Lecture created".into();
+            Ok(())
+        })
+        .unwrap();
+        let name = mp4_name(&e.title);
+        let (client,_,server) = fixture(vec![
+            login(r#"{"token":"fixture-token"}"#),
+            get("/admin/lectures/22", json!({"data":{"id":22,"series_id":null,"series":{"id":"937"},"unrelatedSecret":"response-secret-sentinel"}})),
+            get("/uploads", json!([{"id":"7","name":name,"upload_completed":1},{"id":"8","name":name,"upload_completed":1},{"id":"9","name":"Other episode.mp4"}])),
+        ]).await;
+        let result = inspect_submission(&client, &db, &job, &db.get(&e.id).unwrap())
+            .await
+            .unwrap();
+        assert!(result.contains("series and schedule confirmed"));
+        let saved = db.get(&e.id).unwrap();
+        assert!(saved.submitted.is_none());
+        assert_eq!(saved.torah_submission.unwrap().stage, "Lecture created");
+        let log = db.sync_diagnostics().unwrap();
+        let text = log.to_string();
+        assert!(text.contains("api_request_started"));
+        assert!(text.contains("httpStatus"));
+        assert!(!text.contains("response-secret-sentinel"));
+        let bucket = log["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["event"] == "upload_bucket_readback")
+            .unwrap();
+        assert_eq!(bucket["details"]["status"]["matchingCount"], 2);
+        server.await.unwrap();
+    }
+    #[tokio::test]
     async fn requested_series_is_sent_and_must_match_before_publish() {
-        for actual in [json!(null), json!(936), json!(937)] {
+        for actual in [
+            json!(null),
+            json!(936),
+            json!(937),
+            json!("937"),
+            json!({"id":"937"}),
+        ] {
             let (_dir, db, e, mut settings) = prepared();
             settings.series.get_mut("main").unwrap().torah_config =
                 r#"{"speaker":256,"category":102,"series":937}"#.into();
@@ -919,7 +1076,7 @@ mod tests {
                 post("/admin/lectures", 200, json!({"id":22}), expected),
                 get("/admin/lectures/22", json!({"series_id":actual})),
             ];
-            if actual == 937 {
+            if super::super::readback::numeric_id(&actual) == Some(937) {
                 steps.push(post(
                     "/uploads/7/publish",
                     200,
@@ -930,7 +1087,7 @@ mod tests {
             let (client, _, server) = fixture(steps).await;
             let mut job = authorize(&db, &e, &settings);
             let outcome = submit(&client, &db, &mut job, &db.get(&e.id).unwrap()).await;
-            if actual == 937 {
+            if super::super::readback::numeric_id(&actual) == Some(937) {
                 outcome.unwrap();
             } else {
                 assert!(outcome
@@ -958,7 +1115,10 @@ mod tests {
                     .as_deref(),
                 Some("22")
             );
-            assert_eq!(saved.submitted.is_some(), actual == 937);
+            assert_eq!(
+                saved.submitted.is_some(),
+                super::super::readback::numeric_id(&actual) == Some(937)
+            );
             server.await.unwrap();
         }
     }

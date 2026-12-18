@@ -1,5 +1,6 @@
 pub mod backblaze;
 pub mod google;
+pub mod readback;
 pub mod squarespace;
 mod squarespace_browser;
 mod squarespace_content;

@@ -67,6 +67,46 @@ const state: {
 };
 let SERIES: Settings["series"];
 const thumbnailUrls = new Map<string, string>();
+const thumbnailKeys = new Map<string, string>();
+function loadThumbnails() {
+  for (const id of thumbnailKeys.keys()) {
+    if (!state.episodes.some((e) => e.id === id && e.media.thumbnail)) {
+      thumbnailKeys.delete(id);
+      thumbnailUrls.delete(id);
+    }
+  }
+  for (const e of state.episodes) {
+    const media = e.media.thumbnail;
+    if (!media) continue;
+    const key = JSON.stringify(media);
+    if (thumbnailKeys.get(e.id) === key) continue;
+    thumbnailKeys.set(e.id, key);
+    thumbnailUrls.delete(e.id);
+    void invoke<string>("thumbnail_preview", { id: e.id })
+      .then((url) => {
+        if (thumbnailKeys.get(e.id) !== key) return;
+        thumbnailUrls.set(e.id, url);
+        for (const slot of root.querySelectorAll<HTMLElement>(
+          "[data-thumbnail-id]",
+        )) {
+          if (slot.dataset.thumbnailId === e.id) showThumbnail(slot, url);
+        }
+      })
+      .catch(() => {
+        /* Keep the media icon when the local file is unavailable. */
+      });
+  }
+}
+function showThumbnail(slot: HTMLElement, url: string) {
+  const fallback = slot.innerHTML;
+  const image = new Image();
+  image.alt = "";
+  image.onerror = () => {
+    slot.innerHTML = fallback;
+  };
+  image.src = url;
+  slot.replaceChildren(image);
+}
 let noticeTimer: ReturnType<typeof setTimeout>;
 let credentialStorage = { encryptedFile: false, locked: true };
 let vaultBusy = false;
@@ -130,7 +170,7 @@ function badge(status) {
     ? "error"
     : /Uploading|Synchronizing/.test(status)
       ? "blue"
-      : /Waiting|pending|Draft|Preparation/.test(status)
+      : /Waiting|pending|Draft|Preparation|Verification/.test(status)
         ? "warning"
         : "";
   return `<span class="pill ${type}"><span class="dot"></span>${esc(status)}</span>`;
@@ -240,7 +280,7 @@ function dashboard() {
 function episodeRows(episodes) {
   if (!episodes.length)
     return `<div class="empty"><div class="empty-icon">${icon("audio")}</div><h2>${state.episodes.length ? "No matching episodes" : "Every episode starts here"}</h2><p>${state.episodes.length ? "Try another series or search term." : "Start with an idea. Add your title, schedule, and media whenever they’re ready."}</p>${state.episodes.length ? "" : '<button class="primary" data-action="new">+ Create your first episode</button>'}</div>`;
-  return `<div class="table-wrap"><table><thead><tr><th>EPISODE</th><th>SERIES</th><th>PUBLICATION</th><th>SYNC STATUS</th><th>TORAH ANYTIME</th><th><span class="sr-only">Open</span></th></tr></thead><tbody>${episodes.map((e) => `<tr><td><div class="episode-cell"><div class="thumb">${thumbnailUrls.has(e.id) ? `<img alt="" src="${esc(thumbnailUrls.get(e.id))}">` : icon(e.series === "qa" ? "video" : "audio")}</div><div><button class="episode-link" data-action="open" data-id="${esc(e.id)}">${esc(e.title || "Untitled episode")}</button><div class="meta">${e.series === "main" ? `Episode ${esc(e.number)} · ` : ""}Edited ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(e.updatedAt))}</div></div></div></td><td><span class="series-pill" style="--dot:${SERIES[e.series].color}">${esc(SERIES[e.series].short)}</span></td><td>${formatDate(e)}</td><td>${badge(episodeStatus(e))}</td><td>${badge(e.submitted ? "Submitted" : "Not submitted")}</td><td><button aria-label="Open ${esc(e.title || "untitled episode")}" data-action="open" data-id="${esc(e.id)}" style="border:0;padding:5px">${icon("arrow")}</button></td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>EPISODE</th><th>SERIES</th><th>PUBLICATION</th><th>SYNC STATUS</th><th>TORAH ANYTIME</th><th><span class="sr-only">Open</span></th></tr></thead><tbody>${episodes.map((e) => `<tr><td><div class="episode-cell"><div class="thumb" data-thumbnail-id="${esc(e.id)}">${icon(e.series === "qa" ? "video" : "audio")}</div><div><button class="episode-link" data-action="open" data-id="${esc(e.id)}">${esc(e.title || "Untitled episode")}</button><div class="meta">${e.series === "main" ? `Episode ${esc(e.number)} · ` : ""}Edited ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(e.updatedAt))}</div></div></div></td><td><span class="series-pill" style="--dot:${SERIES[e.series].color}">${esc(SERIES[e.series].short)}</span></td><td>${formatDate(e)}</td><td>${badge(episodeStatus(e))}</td><td>${badge(e.submitted ? "Submitted" : "Not submitted")}</td><td><button aria-label="Open ${esc(e.title || "untitled episode")}" data-action="open" data-id="${esc(e.id)}" style="border:0;padding:5px">${icon("arrow")}</button></td></tr>`).join("")}</tbody></table></div>`;
 }
 function input(label, name, value, type = "text", extra = "") {
   return `<label class="field ${extra}"><span>${label}</span><input data-field="${name}" type="${type}" value="${esc(value)}" ${type === "number" ? 'min="1" step="1"' : ""}></label>`;
@@ -252,7 +292,7 @@ function editor() {
     return dashboard();
   }
   const d = derived(e, state.settings);
-  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace duplication plan</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work from this workspace. Uploaded media, remote posts, and source files are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="torah-topic-fields">${torahEpisodeTopics(e)}</div><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
+  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace publishing</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work from this workspace. Uploaded media, remote posts, and source files are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="torah-topic-fields">${torahEpisodeTopics(e)}</div><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
 }
 function schedulePreview(e) {
   try {
@@ -279,7 +319,7 @@ function squarespacePlan(e: EpisodeView) {
   const p = e.squarespace;
   if (!p)
     return "<p>Reopen the current desktop app to load the duplication plan.</p>";
-  return `<p id="squarespace-auth-status" role="status">${esc(squarespaceMessage)}</p><span id="squarespace-auth-controls">${squarespaceBusy ? '<button data-action="cancel-squarespace">Cancel connection check</button>' : ""}</span><p>Duplicate ${p.templateId ? `template ${esc(p.templateId)}` : "the latest published post"}.${e.remote.squarespace ? ` Saved duplicate ID: ${esc(e.remote.squarespace.id)}.` : ""} Main-show posts use the reviewed scheduled-save mapping below.</p><div class="preview">Title: ${esc(p.title)}
+  return `<p id="squarespace-auth-status" role="status">${esc(squarespaceMessage)}</p><span id="squarespace-auth-controls">${squarespaceBusy ? '<button data-action="cancel-squarespace">Cancel connection check</button>' : ""}</span><p>Duplicate ${p.templateId ? `template ${esc(p.templateId)}` : "the latest published post"}.${e.remote.squarespace ? ` Saved duplicate ID: ${esc(e.remote.squarespace.id)}.` : ""} Posts are scheduled automatically once the required information and uploads are ready.</p><div class="preview">Title: ${esc(p.title)}
 YouTube ID: ${esc(p.videoId || "Waiting for upload")}
 Audio link: ${esc(p.audioUrl || "Waiting for upload")}
 Audio title: ${esc(p.audioTitle)}
@@ -287,7 +327,7 @@ Podcast title: ${esc(p.title)}
 File size: ${esc(p.fileSize || "Waiting for upload")}
 URL slug: ${esc(p.slug)}
 Thumbnail: ${esc(p.thumbnailName)}
-Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${e.series === "main" ? `<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule main episode on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>` : ""}${e.remote.squarespace ? '<button data-action="inspect-squarespace-schedule">Check saved schedule</button><p id="squarespace-schedule-readback" aria-live="polite"></p>' : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
+Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${`<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>`}${e.remote.squarespace ? '<button data-action="inspect-squarespace-schedule">Check saved schedule</button><p id="squarespace-schedule-readback" aria-live="polite"></p>' : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
 }
 function operations(e) {
   const keys = [
@@ -296,14 +336,7 @@ function operations(e) {
   ];
   return keys
     .map((key) => {
-      const op =
-        key === "squarespace" && e.series !== "main"
-          ? {
-              status: "Not implemented",
-              message:
-                "This series still needs a captured duplication/save workflow. Native scheduling is not implemented.",
-            }
-          : e.operations[key] || { status: "Not started" };
+      const op = e.operations[key] || { status: "Not started" };
       const review = REVIEW_RESUME[key];
       const reviewControls =
         op.status === "Review required"
@@ -311,7 +344,7 @@ function operations(e) {
             ? `<p>Automatic retry is paused until you check the remote destination.</p><p class="meta">${esc(review.hint)}</p><button data-action="resume-review-reconcile" data-id="${esc(key)}">${esc(review.reconcile)}</button> <button data-action="resume-review-retry" data-id="${esc(key)}">${esc(review.retry)}</button>`
             : "<p>Inspect the destination before any restart. In-app review recovery for this operation is not available yet.</p>"
           : "";
-      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">${key === "squarespace" ? "Verify connection & retry" : "Retry operation"}</button>` : ""}${reviewControls}</div>`;
+      return `<div class="op"><div class="op-top"><span>${esc(OP_NAMES[key] || key.replace("Sharing", " sharing"))}</span>${badge(op.status === "Failed" && /readback|schedule is not verified|series could not be verified/.test(op.message || "") ? "Verification needed" : op.status)}</div>${op.message ? `<p>${esc(op.message)}</p>` : ""}${["Uploading", "Synchronizing"].includes(op.status) ? `<progress value="${op.progress || 0}" max="100" aria-label="${esc(OP_NAMES[key] || key)} progress"></progress>` : ""}${["Failed", "Authentication required"].includes(op.status) ? `<button data-action="retry" data-id="${esc(key)}">${key === "squarespace" ? "Verify connection & retry" : "Retry operation"}</button>` : ""}${reviewControls}${["youtubeMetadata", "squarespace", "torahSubmit"].includes(key) && e.operations[key] ? `<button data-action="check-remote-status" data-id="${esc(key)}">Check remote status</button>` : ""}</div>`;
     })
     .join("");
 }
@@ -456,7 +489,7 @@ function torahPreview(e: EpisodeView) {
 }
 function settingsScreen() {
   const settings = state.settings;
-  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. After a rename, the new copy is verified and saved before the original file version is deleted. Cleanup failures have a separate retry operation.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access; Main-show draft creation is available from the episode editor. Other-series writes still need field mapping.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded uses the publication date and time. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
+  return `<div class="eyebrow">Your desktop workspace</div><div class="heading"><div><h1>Settings</h1><p class="subtitle">SQLite stores your workspace. Your selected credential store protects passwords and tokens.</p></div></div><div class="settings-grid">${vaultControls()}<section class="card"><h2>Google accounts</h2><label class="field"><span>Required YouTube channel ID or @handle</span><input data-setting="youtubeChannelId" value="${esc(settings.youtubeChannelId || "")}" placeholder="@RabbiOrlofsky"></label><p>Uploads and updates stop unless the authorized channel matches this channel. Reconnect YouTube and select the intended channel or Brand Account. Existing videos stay on their original channel.</p><label class="field"><span>Desktop OAuth client ID</span><input data-setting="googleClientId" value="${esc(settings.googleClientId)}"></label><label class="field"><span>Drive staging folder ID</span><input data-setting="driveFolder" value="${esc(settings.driveFolder)}"></label>${credentialInput("Google desktop client secret", "google-client-secret")}${["youtube", "drive"].map((account) => `<h3>${account === "youtube" ? "YouTube" : "Google Drive"}</h3><p>${esc(settings.accounts[account] || "Not connected")}</p><div class="button-row"><button data-action="connect" data-id="${account}">Connect in system browser</button><button data-action="test" data-id="${account}">Test connection</button></div>`).join("")}<p>Uses PKCE with a temporary loopback callback. Access and refresh tokens stay in your selected credential store.</p></section><section class="card"><h2>Backblaze B2</h2>${credentialInput("Application key ID", "b2-key-id")}${credentialInput("Application key", "b2-application-key")}<button data-action="test" data-id="backblaze">Test authorization</button><p>Uploads stream from disk. Filename changes use server-side copy. After a rename, the new copy is verified and saved before the original file version is deleted. Cleanup failures have a separate retry operation.</p></section><section class="card" id="squarespace-settings"><h2>Squarespace 7.0</h2><p id="squarespace-status" role="status">${esc(squarespaceMessage || settings.accounts.squarespace || "No verified Squarespace connection")}</p><div class="button-row">${squarespaceButtons()}</div><p>A dedicated Chrome window opens for Continue with Google. Authentication is marked complete only after overlapping browser/API requests and a final backend check pass. The session is saved in your credential store; the login window then closes.</p><p>Keep Squarespace open in your regular browser too when testing, so you can check that both remain usable. This test verifies read-only collection access. Posts are scheduled automatically from the episode editor when ready.</p><button data-action="forget-credential" data-id="squarespace-auth" ${squarespaceBusy ? "disabled" : ""}>Forget saved connection</button><details><summary>Manual session fallback</summary>${credentialInput("Session cookie header", "squarespace-session")}${credentialInput("CSRF crumb", "squarespace-crumb")}<p>These values alone do not pass the simultaneous-use requirement. Use Connect Squarespace to complete verification.</p></details><button data-action="link" data-id="https://rabbiorlofsky.squarespace.com/config/pages">Open Squarespace admin</button></section><section class="card"><h2>Torah Anytime</h2>${credentialInput("Username (email)", "torah-email")}${credentialInput("Password", "torah-password")}<div class="button-row"><button data-action="test" data-id="torah">Sign in &amp; test connection</button><button data-action="forget-credential" data-id="torah-token">Forget saved session</button></div><p>Sign-in exchanges your saved credentials for a bearer token, also stored in your credential store. The connection test only reads upload status; it never submits a lecture.</p><p>Private script and saved Upload Media page reviewed. Description uses desc, scheduling uses schedule_publish, and date_recorded uses the publication date and time. The Drive video is ingested automatically once sharing is ready. Lecture creation and /publish require Submit in the episode editor. Scheduled submissions require native schedule readback before /publish.</p></section></div><div class="section-label">Series configuration</div>${Object.entries(
     SERIES,
   )
     .map(
@@ -533,6 +566,7 @@ function modal() {
     )}<button class="modal-close" data-action="close-modal">Cancel</button></section></div>`;
 }
 function render() {
+  loadThumbnails();
   root.innerHTML = shell(
     state.screen === "editor"
       ? editor()
@@ -540,6 +574,12 @@ function render() {
         ? settingsScreen()
         : dashboard(),
   );
+  for (const slot of root.querySelectorAll<HTMLElement>(
+    "[data-thumbnail-id]",
+  )) {
+    const url = thumbnailUrls.get(slot.dataset.thumbnailId!);
+    if (url) showThumbnail(slot, url);
+  }
   if (vaultPromptOpen)
     root.querySelector<HTMLInputElement>(".vault-dialog input")?.focus();
   else if (state.modal)
@@ -751,6 +791,18 @@ root.addEventListener("click", async (event) => {
         state.episodes[state.episodes.findIndex((x) => x.id === e.id)] = e;
         render();
         notify("File selected. Background uploads are queued.");
+      }
+    } else if (action === "check-remote-status") {
+      await pendingSaves;
+      try {
+        const message = await invoke<string>("check_remote_status", {
+          id: state.active,
+          operation: id,
+        });
+        await refresh(true);
+        notify(message);
+      } catch (error) {
+        notify(String(error));
       }
     } else if (action === "inspect-squarespace-schedule") {
       await pendingSaves;

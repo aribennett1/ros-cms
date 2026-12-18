@@ -53,12 +53,14 @@ pub(super) fn main_draft(mut post: Value, source: &str, plan: &SquarespacePlan) 
         .ok_or("Unsupported Squarespace body layout")?;
     let (mut embeds, mut audios, mut sponsors) = (0, 0, 0);
     update_rows(rows, plan, &mut embeds, &mut audios, &mut sponsors)?;
-    if (embeds, audios, sponsors) != (1, 1, 1) {
+    if embeds != 1 || audios != 1 || (plan.content_sponsorship.is_some() && sponsors != 1) {
         return Err("Expected exactly one YouTube embed, audio block, and separate sponsorship block before the preserved footer. No post was saved.".into());
     }
     post["title"] = json!(plan.title);
     post["urlId"] = json!(plan.slug);
-    post["excerpt"] = json!({"html":text_html(plan.excerpt.as_deref().unwrap_or("")),"raw":false});
+    if let Some(excerpt) = &plan.excerpt {
+        post["excerpt"] = json!({"html":text_html(excerpt),"raw":false});
+    }
     post["workflowState"] = json!(2); // Confirmed by the scheduled-save recording.
     post["publishOn"] = json!(scheduled_millis(plan)?);
     Ok(post)
@@ -101,7 +103,10 @@ fn update_rows(
                 })
                 .map(|(i, _)| i)
                 .collect();
-            for index in footers {
+            for index in footers
+                .into_iter()
+                .filter(|_| p.content_sponsorship.is_some())
+            {
                 if index == 0
                     || blocks[index - 1]["type"] != 2
                     || is_footer(blocks[index - 1]["value"]["html"].as_str().unwrap_or(""))
@@ -158,19 +163,21 @@ fn update_rows(
                     value["audioAssetLength"] = json!(p.file_size);
                     value["title"] = json!(p.title);
                     value["iTunesTitle"] = json!(p.title);
-                    value["iTunesEpisode"] = json!(p
-                        .episode_number
-                        .ok_or("Main episode number missing")?
-                        .to_string());
-                    value["iTunesSummary"] = json!(p
-                        .podcast_summary
-                        .as_deref()
-                        .ok_or("Podcast summary missing")?);
-                    value["iTunesEpisodeNote"] = json!({"html":text_html(p.podcast_notes.as_deref().ok_or("Podcast notes missing")?),"raw":false});
-                    value["iTunesSeason"] = json!("");
-                    value["iTunesDuration"] = json!("");
-                    value["iTunesExplicit"] = json!(false);
-                    value["iTunesEpisodeType"] = json!("full");
+                    if p.episode_number.is_some() {
+                        value["iTunesEpisode"] = json!(p
+                            .episode_number
+                            .ok_or("Main episode number missing")?
+                            .to_string());
+                        value["iTunesSummary"] = json!(p
+                            .podcast_summary
+                            .as_deref()
+                            .ok_or("Podcast summary missing")?);
+                        value["iTunesEpisodeNote"] = json!({"html":text_html(p.podcast_notes.as_deref().ok_or("Podcast notes missing")?),"raw":false});
+                        value["iTunesSeason"] = json!("");
+                        value["iTunesDuration"] = json!("");
+                        value["iTunesExplicit"] = json!(false);
+                        value["iTunesEpisodeType"] = json!("full");
+                    }
                     *audios += 1;
                 }
             }
@@ -250,6 +257,39 @@ mod tests {
             },
         );
         crate::integrations::squarespace_plan::plan(&e, &s, &derive(&e, &s))
+    }
+    #[test]
+    fn nonmain_save_preserves_notes_excerpt_and_podcast_settings_without_sponsor_block() {
+        let mut before = fixture();
+        before["body"]["layout"]["rows"][0]["columns"][0]["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .remove(2);
+        let mut p = plan();
+        p.episode_number = None;
+        p.content_sponsorship = None;
+        p.excerpt = None;
+        p.podcast_summary = None;
+        p.podcast_notes = None;
+        let after = main_draft(before.clone(), "222222222222222222222222", &p).unwrap();
+        let old = &before["body"]["layout"]["rows"][0]["columns"][0]["blocks"];
+        let new = &after["body"]["layout"]["rows"][0]["columns"][0]["blocks"];
+        assert_eq!(old[2], new[2]);
+        assert_eq!(before["excerpt"], after["excerpt"]);
+        for field in [
+            "iTunesEpisode",
+            "iTunesSummary",
+            "iTunesEpisodeNote",
+            "iTunesSeason",
+            "iTunesDuration",
+            "iTunesEpisodeType",
+            "iTunesExplicit",
+            "subtitle",
+        ] {
+            assert_eq!(old[1]["value"][field], new[1]["value"][field]);
+        }
+        assert_eq!(new[1]["value"]["audioAssetExternalUrl"], p.audio_url);
+        assert_eq!(after["workflowState"], 2);
     }
     #[test]
     fn schedule_requires_future_time_and_preserves_eastern_instant() {

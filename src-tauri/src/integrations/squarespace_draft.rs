@@ -8,6 +8,46 @@ use crate::{
 };
 type Outcome<T> = std::result::Result<T, Failure>;
 impl Squarespace {
+    pub async fn check_saved_post(
+        &self,
+        e: &Episode,
+        settings: &Settings,
+        db: &Database,
+        job: &Job,
+    ) -> Outcome<()> {
+        let _guard = self.operation.lock().await;
+        let saved = e
+            .remote
+            .get("squarespace")
+            .ok_or_else(|| Failure::permanent("No saved Squarespace post."))?;
+        let mut session = self.saved().map_err(Failure::authentication)?;
+        let actual = self
+            .full_draft_post(
+                &settings.series[&e.series].collection_id,
+                &saved.id,
+                &mut session,
+            )
+            .await?;
+        let plan = squarespace_plan::plan(e, settings, &derive(e, settings));
+        let expected = main_draft(actual.clone(), &saved.identity, &plan)?;
+        db.record_sync(job, "saved_post_readback", json!({"method":"GET","path":format!("/api/content/blogs/{}/text-posts/{}",plan.collection_id,saved.id),"duplicateId":saved.id,"workflowState":actual["workflowState"],"requestedPublishOn":expected["publishOn"],"savedPublishOn":actual["publishOn"],"firstLayoutDifference":crate::integrations::readback::first_difference(&expected["body"]["layout"], &actual["body"]["layout"], "body.layout")}));
+        let image = e
+            .media
+            .get("thumbnail")
+            .ok_or_else(|| Failure::permanent("No selected thumbnail to verify."))?;
+        let checkpoint = job.result.as_ref().ok_or_else(|| {
+            Failure::permanent("No saved image checkpoint; inspect the existing post.")
+        })?;
+        if checkpoint["thumbnailIdentity"].as_str() != Some(image.identity.as_str())
+            || !thumbnail_ready(
+                &actual,
+                checkpoint["previousCoverUrl"].as_str().unwrap_or(""),
+            )
+        {
+            return Err(Failure::permanent("The current Squarespace thumbnail could not be confirmed from its saved upload checkpoint."));
+        }
+        verify_draft_readback(&expected, &actual)
+    }
     pub async fn inspect_schedule(&self, e: &Episode, settings: &Settings) -> Result<String> {
         let _guard = self.operation.lock().await;
         let mut session = self.saved()?;
@@ -174,11 +214,6 @@ impl Squarespace {
         e: &Episode,
         settings: &Settings,
     ) -> Outcome<()> {
-        if e.series != "main" {
-            return Err(Failure::permanent(
-                "Parsha and Q&A draft saves require their own captured field mappings.",
-            ));
-        }
         let p = squarespace_plan::plan(e, settings, &derive(e, settings));
         if !p.blockers.is_empty() {
             return Err(Failure::permanent(p.blockers.join(" ")));
@@ -460,6 +495,8 @@ impl Squarespace {
             "duplicateId":id,"requestedPublishOn":payload["publishOn"],
             "savedPublishOn":checked["publishOn"],"requestedPublication":p.publish_at,
             "publicationTimezone":e.timezone,
+            "workflowState":checked["workflowState"],
+            "firstLayoutDifference":crate::integrations::readback::first_difference(&payload["body"]["layout"], &checked["body"]["layout"], "body.layout"),
             "differenceMillis":timestamp_millis(&checked["publishOn"]).zip(timestamp_millis(&payload["publishOn"])).map(|(a,b)|a-b),
         }));
         verify_draft_readback(&payload, &checked)?;
@@ -557,8 +594,15 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
     if !same_schedule(&expected["publishOn"], &actual["publishOn"]) {
         return Err(Failure::permanent(format!("Squarespace schedule mismatch: requested publishOn={}, saved publishOn={}. Use Check saved schedule to compare both times in the episode timezone. The existing duplicate is retained.",expected["publishOn"],actual["publishOn"])));
     }
-    if actual["workflowState"] != 2 || expected["body"]["layout"] != actual["body"]["layout"] {
-        return Err(Failure::permanent("Saved draft content/state readback did not match. Inspect the existing duplicate; the scheduled state and time must match."));
+    if crate::integrations::readback::numeric_id(&actual["workflowState"]) != Some(2) {
+        return Err(Failure::permanent(format!("Squarespace post saved; schedule state unconfirmed (expected 2, received {}). The existing post is retained.", actual["workflowState"])));
+    }
+    if let Some(path) = crate::integrations::readback::first_difference(
+        &expected["body"]["layout"],
+        &actual["body"]["layout"],
+        "body.layout",
+    ) {
+        return Err(Failure::permanent(format!("Squarespace post and schedule saved; content verification differs at {path}. Check remote status before retrying. The existing post is retained.")));
     }
     Ok(())
 }

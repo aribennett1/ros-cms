@@ -63,12 +63,11 @@ pub fn plan(e: &Episode, s: &Settings, d: &Derived) -> SquarespacePlan {
     if let Some(error) = &d.schedule_error {
         blockers.push(error.clone());
     }
-    if main
-        && !e
-            .publish_at
-            .as_deref()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-            .is_some_and(|v| v > chrono::Utc::now())
+    if !e
+        .publish_at
+        .as_deref()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .is_some_and(|v| v > chrono::Utc::now())
     {
         blockers.push("Choose a future publication date and time.".into());
     }

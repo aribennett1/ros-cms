@@ -106,3 +106,32 @@ episode-number suffix; YouTube and Squarespace retain `(Ep. {number})`. Squaresp
 `squarespace-cdn.com` and `static1.squarespace.com`, while still requiring a changed
 cover after the saved thumbnail-upload checkpoint before saving content. Live 7.0
 post responses omit `mainImageId`; it is optional.
+
+## Sync diagnostics version 2
+
+Exports now include a point-in-time projection of episode operations, owned remote IDs,
+TorahAnytime submission stages and reviewed IDs, and queued job states/checkpoints.
+They omit credentials, resumable session URLs, raw provider bodies, descriptions,
+local file paths, and thumbnail data. Historical version 1 exports cannot recover
+API response fields that were never recorded.
+
+Each TorahAnytime workflow GET/POST has a request ID, method, endpoint path,
+start event, elapsed time, and completion/error event. Successful responses include
+HTTP status. Error messages retain provider HTTP status when available. The adapter
+may refresh an expired token internally; the trace represents the workflow API call,
+not each token-refresh HTTP exchange. Request summaries allowlist series, category,
+schedule and lecture ID; response summaries allowlist field names, IDs and status
+values. Lecture creation, ingestion and video processing have separate events.
+
+**Check remote status** reads saved YouTube/Squarespace details before correcting
+local status. The TorahAnytime check reads the saved lecture and matching media
+bucket entries, records returned series/schedule fields and matching upload IDs,
+and makes no submission calls. A remaining bucket file alone does not establish
+that the app uploaded twice or that a scheduled lecture failed. The check does not
+infer published/processed status from a lecture's existence.
+
+Schedule comparisons use the same second. Squarespace layout checks normalize
+numeric JSON representations while retaining every field and array position;
+real differences report their exact field path. TorahAnytime series readback
+supports numeric/string IDs, ID objects, and lecture response envelopes. Missing
+or different series/schedule values still prevent a final processing call.

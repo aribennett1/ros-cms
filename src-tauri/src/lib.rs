@@ -30,6 +30,97 @@ fn list_episodes(state: State<'_, Arc<AppState>>) -> Result<Vec<EpisodeView>> {
     Ok(state.db.list()?.into_iter().map(|e| view(e, &s)).collect())
 }
 #[tauri::command]
+async fn thumbnail_preview(state: State<'_, Arc<AppState>>, id: String) -> Result<String> {
+    use base64::Engine;
+    let episode = state.db.get(&id)?;
+    let media = episode
+        .media
+        .get("thumbnail")
+        .ok_or("No thumbnail selected")?;
+    let mut file = tokio::fs::File::open(&media.path)
+        .await
+        .map_err(|_| "Cannot open thumbnail")?;
+    // Bound the read even if the selected file has changed since it was saved.
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "Cannot read thumbnail")?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("Thumbnail exceeds 2 MB".into());
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else {
+        return Err("Thumbnail must be a JPG or PNG image".into());
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+#[tauri::command]
+async fn check_remote_status(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    operation: String,
+) -> Result<String> {
+    let e = state.db.get(&id)?;
+    let job = state.db.latest_job(&id, &operation)?;
+    if job.state == "Running" {
+        return Err("Wait for the current operation to finish before checking.".into());
+    }
+    let result = match operation.as_str() {
+        "youtubeMetadata" => integrations::google::check_metadata(&state, &e, &job).await,
+        "squarespace" => {
+            state
+                .squarespace
+                .check_saved_post(&e, &state.db.settings()?, &state.db, &job)
+                .await
+        }
+        "torahSubmit" => {
+            return integrations::torah_workflow::inspect_submission(
+                &state.torah,
+                &state.db,
+                &job,
+                &e,
+            )
+            .await
+            .map_err(|error| error.message)
+        }
+        _ => return Err("This operation does not support a remote status check.".into()),
+    };
+    state.db.record_sync(&job, "remote_status_checked", serde_json::json!({"readOnly":true,"matched":result.is_ok(),"message":result.as_ref().err().map(|error|&error.message)}));
+    result.map_err(|error| error.message)?;
+    state.db.update(&id, |latest| {
+        if latest.revision != e.revision {
+            return Err("Episode changed during the check. Check again.".into());
+        }
+        let op = latest.operations.entry(operation.clone()).or_default();
+        op.status = if e.publish_at.is_some() {
+            "Scheduled"
+        } else {
+            "Synchronized"
+        }
+        .into();
+        op.message = "Saved remote details confirmed by a read-only check.".into();
+        op.confirmed_publication = e.publish_at.clone();
+        op.last_success = Some(chrono::Utc::now().to_rfc3339());
+        if operation == "squarespace" {
+            if let Some(remote) = latest.remote.get_mut("squarespace") {
+                remote.verified = true;
+            }
+        }
+        Ok(())
+    })?;
+    let _ = state.handle.emit("episode-changed", &id);
+    Ok("Saved remote details confirmed. This check made no remote changes.".into())
+}
+#[tauri::command]
 fn remove_episode_local(state: State<'_, Arc<AppState>>, id: String) -> Result<()> {
     state.db.remove_local(&id)?;
     let _ = state.handle.emit("episode-changed", &id);
@@ -610,6 +701,8 @@ pub fn run() {
             create_episode,
             update_episode,
             select_media,
+            thumbnail_preview,
+            check_remote_status,
             credential_status,
             credential_storage_status,
             create_credential_vault,

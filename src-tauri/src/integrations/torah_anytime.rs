@@ -116,6 +116,14 @@ impl TorahAnytime {
         &self,
         path: &str,
     ) -> std::result::Result<Value, crate::jobs::Failure> {
+        self.read_api_with_status(path)
+            .await
+            .map(|(value, _)| value)
+    }
+    pub(super) async fn read_api_with_status(
+        &self,
+        path: &str,
+    ) -> std::result::Result<(Value, u16), crate::jobs::Failure> {
         use crate::jobs::Failure;
         let token = self.bearer(None).await?;
         let send = |token: String| {
@@ -159,6 +167,7 @@ impl TorahAnytime {
             .await?
             .json()
             .await
+            .map(|value| (value, status.as_u16()))
             .map_err(|_| Failure::permanent("Torah Anytime returned an unreadable response."))
     }
     pub(super) async fn post_api(

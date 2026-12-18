@@ -1,8 +1,8 @@
 import { test, expect } from "@playwright/test";
 
-async function desktopFixture(page, ready = true) {
+async function desktopFixture(page, ready = true, thumbnail = false) {
   await page.addInitScript(
-    ({ ready }) => {
+    ({ ready, thumbnail }) => {
       const now = "2026-12-15T00:00:00Z";
       const series = Object.fromEntries(
         ["main", "parsha", "qa"].map((id) => [
@@ -56,7 +56,18 @@ async function desktopFixture(page, ready = true) {
         createdAt: now,
         updatedAt: now,
         revision: 0,
-        media: {},
+        media: thumbnail
+          ? {
+              thumbnail: {
+                name: "cover.png",
+                identity: "cover-1",
+                path: "/cover.png",
+                size: 68,
+                modified: 1,
+                kind: "thumbnail",
+              },
+            }
+          : {},
         remote: { torahUpload: { id: "7", verified: ready } },
         operations: {},
         submitted: null,
@@ -114,7 +125,10 @@ async function desktopFixture(page, ready = true) {
                 size: 1024,
               };
               result = e;
-            } else if (command === "list_episodes") result = [e];
+            } else if (command === "thumbnail_preview")
+              result =
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAscAAAAASUVORK5CYII=";
+            else if (command === "list_episodes") result = [e];
             else if (command === "get_settings") result = settings;
             else if (command === "update_episode") {
               Object.assign(e, args.patch);
@@ -143,7 +157,7 @@ async function desktopFixture(page, ready = true) {
         },
       });
     },
-    { ready },
+    { ready, thumbnail },
   );
   await page.goto("/");
   await page
@@ -258,3 +272,56 @@ for (const platform of ["MacIntel", "Win32"]) {
     await context.close();
   });
 }
+
+test("episode list displays a saved thumbnail", async ({ page }) => {
+  await desktopFixture(page, true, true);
+  await page.getByRole("button", { name: "All episodes", exact: true }).click();
+  const image = page.locator(".thumb img");
+  await expect(image).toBeVisible();
+  await expect(image).toHaveJSProperty("naturalWidth", 1);
+});
+
+test("remote status inspection does not authorize or retry a submission", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.evaluate(() => {
+    const ipc = window["__TAURI_INTERNALS__"];
+    const original = ipc.invoke;
+    ipc.invoke = async (command, args) => {
+      if (command === "check_remote_status") {
+        window["__ipcCalls"].push(command);
+        return "Existing lecture inspected; no remote changes.";
+      }
+      const result = await original(command, args);
+      if (command === "list_episodes" || command === "update_episode") {
+        const episode = command === "list_episodes" ? result[0] : result;
+        episode.operations.torahSubmit = {
+          status: "Failed",
+          message:
+            "Lecture created, but the requested Torah Anytime series could not be verified.",
+        };
+      }
+      return result;
+    };
+  });
+  await page.locator('[data-field="title"]').fill("Inspected episode");
+  await expect(
+    page.getByRole("heading", { name: "Inspected episode", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "All episodes" }).click();
+  await page.getByText("Inspected episode", { exact: true }).click();
+  await expect(
+    page.getByText("Verification needed", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Check remote status", exact: true })
+    .click();
+  await expect(page.locator("#notice")).toContainText(
+    "Existing lecture inspected",
+  );
+  const calls = await page.evaluate(() => window["__ipcCalls"]);
+  expect(calls).toContain("check_remote_status");
+  expect(calls).not.toContain("submit_torah");
+  expect(calls).not.toContain("retry_operation");
+});

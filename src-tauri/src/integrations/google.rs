@@ -527,7 +527,41 @@ fn uploaded_resource(
         ..Default::default()
     })
 }
-pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> {
+pub async fn check_metadata(state: &AppState, e: &Episode, job: &crate::jobs::Job) -> Outcome<()> {
+    let settings = state.db.settings()?;
+    let expected = derive(e, &settings);
+    let video = e
+        .remote
+        .get("youtube")
+        .ok_or_else(|| Failure::permanent("No saved YouTube video."))?;
+    youtube_video_access(state, &video.id).await?;
+    let url = format!(
+        "https://www.googleapis.com/youtube/v3/videos?part=snippet,status,processingDetails&id={}",
+        urlencoding::encode(&video.id)
+    );
+    let remote = json_request(state, "youtube", reqwest::Method::GET, &url, None).await?;
+    let actual = &remote["items"][0];
+    state.db.record_sync(job, "metadata_readback", json!({"method":"GET","path":"/youtube/v3/videos","videoId":video.id,"requestedPublication":e.publish_at,"savedPublication":actual["status"]["publishAt"],"privacyStatus":actual["status"]["privacyStatus"],"processingStatus":actual["processingDetails"]["processingStatus"],"titleMatches":actual["snippet"]["title"]==expected.title,"descriptionMatches":actual["snippet"]["description"]==expected.description}));
+    if actual["snippet"]["title"] != expected.title
+        || actual["snippet"]["description"] != expected.description
+    {
+        return Err(Failure::permanent("YouTube video exists; its saved title or description differs from this episode. This check made no changes."));
+    }
+    if let Some(wanted) = &e.publish_at {
+        if !actual["status"]["publishAt"]
+            .as_str()
+            .is_some_and(|when| super::readback::same_instant(wanted, when))
+        {
+            return Err(Failure::permanent(format!("YouTube video exists; schedule confirmation is incomplete. Requested {wanted}; returned {} (privacy {}). This check made no changes.", actual["status"]["publishAt"],actual["status"]["privacyStatus"])));
+        }
+    }
+    Ok(())
+}
+pub async fn metadata(
+    state: &AppState,
+    e: &Episode,
+    job: &crate::jobs::Job,
+) -> Outcome<Option<String>> {
     let settings = state.db.settings()?;
     let d = derive(e, &settings);
     let resource = e
@@ -583,8 +617,8 @@ pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> 
             ));
         }
         if video["processingDetails"]["processingStatus"] != "succeeded" {
-            return Err(Failure::transient(
-                "YouTube is still processing; retry when complete",
+            return Err(Failure::waiting(
+                "YouTube is still processing; the schedule will be applied automatically",
             ));
         }
         json_request(
@@ -597,6 +631,7 @@ pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> 
         .await?;
     }
     let checked = json_request(state, "youtube", reqwest::Method::GET, &url, None).await?;
+    state.db.record_sync(job, "schedule_readback", json!({"method":"GET","path":"/youtube/v3/videos","videoId":id,"requestedPublication":schedule,"savedPublication":checked["items"][0]["status"]["publishAt"],"privacyStatus":checked["items"][0]["status"]["privacyStatus"]}));
     if checked["items"][0]["snippet"]["title"] != d.title
         || checked["items"][0]["snippet"]["description"] != d.description
     {
@@ -605,12 +640,13 @@ pub async fn metadata(state: &AppState, e: &Episode) -> Outcome<Option<String>> 
         ));
     }
     if let Some(when) = &schedule {
-        let received = checked["items"][0]["status"]["publishAt"]
+        if !checked["items"][0]["status"]["publishAt"]
             .as_str()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
-        let wanted = chrono::DateTime::parse_from_rfc3339(when).ok();
-        if received != wanted {
-            return Err(Failure::transient("YouTube schedule is not verified"));
+            .is_some_and(|actual| super::readback::same_instant(when, actual))
+        {
+            return Err(Failure::waiting(
+                "Waiting for YouTube to confirm the saved schedule",
+            ));
         }
     }
     Ok(schedule)

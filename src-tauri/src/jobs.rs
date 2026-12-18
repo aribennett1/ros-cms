@@ -34,9 +34,6 @@ impl Database {
             })
             .map_err(|_| "Episode not found")?;
         let episode: Episode = serde_json::from_str(&raw).map_err(|_| "Invalid saved episode")?;
-        if episode.series != "main" {
-            return Err("Only the main-show draft workflow is mapped. Parsha and Q&A captures are still needed.".into());
-        }
         let p = crate::integrations::squarespace_plan::plan(
             &episode,
             settings,
@@ -57,6 +54,12 @@ impl Database {
             );
         }
         enqueue(&c, &episode, "squarespace", fp)
+    }
+    pub fn latest_job(&self, id: &str, operation: &str) -> Result<Job> {
+        let c = self.0.lock().map_err(|_| "Database lock failed")?;
+        let raw: String = c.query_row("SELECT document FROM jobs WHERE episode_id=?1 AND operation=?2 ORDER BY rowid DESC LIMIT 1", params![id, operation], |r|r.get(0))
+            .map_err(|_| "No saved operation is available to inspect")?;
+        serde_json::from_str(&raw).map_err(|_| "Invalid saved job".into())
     }
     pub fn queue(&self, e: &Episode, operation: &str, fingerprint: String) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
