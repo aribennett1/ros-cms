@@ -310,13 +310,13 @@ pub fn derive(e: &Episode, s: &Settings) -> Derived {
     let filename = if e.title.trim().is_empty() {
         format!("draft-{}.mp3", e.id)
     } else {
-        format!(
-            "{}.mp3",
-            e.title
-                .trim()
-                .trim_end_matches(".mp3")
-                .replace(['/', '\\', '\0'], "-")
-        )
+        let stem = e.title.trim().trim_end_matches(".mp3");
+        let stem = if e.series == "main" {
+            format!("{} (Ep. {})", stem, e.number.unwrap_or(1))
+        } else {
+            stem.to_owned()
+        };
+        format!("{}.mp3", stem.replace(['/', '\\', '\0'], "-"))
     };
     let generated_slug = match e.series.as_str() {
         "main" => e.number.map(|n| n.to_string()).unwrap_or_default(),
@@ -408,9 +408,10 @@ mod tests {
             e.title = "A + B שלום".into();
             let d = derive(&e, &s);
             assert!(d.suggested_audio_url.contains(tracking));
+            let suffix = if id == "main" { "+%28Ep.+12%29" } else { "" };
             assert!(d
                 .suggested_audio_url
-                .ends_with("A+%2B+B+%D7%A9%D7%9C%D7%95%D7%9D.mp3"));
+                .ends_with(&format!("A+%2B+B+%D7%A9%D7%9C%D7%95%D7%9D{suffix}.mp3")));
         }
     }
     #[test]

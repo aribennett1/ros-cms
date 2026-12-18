@@ -749,6 +749,10 @@ mod tests {
     fn torah_title_omits_episode_suffix_while_other_platforms_keep_it() {
         let (_dir, _db, e, s) = prepared();
         assert_eq!(derive(&e, &s).title, "Reviewed title (Ep. 1)");
+        assert_eq!(derive(&e, &s).filename, "Reviewed title (Ep. 1).mp3");
+        assert!(derive(&e, &s)
+            .suggested_audio_url
+            .ends_with("Reviewed+title+%28Ep.+1%29.mp3"));
         assert_eq!(
             super::super::squarespace_plan::plan(&e, &s, &derive(&e, &s)).title,
             "Reviewed title (Ep. 1)"
