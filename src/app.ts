@@ -216,18 +216,8 @@ function shell(content) {
       "",
     )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${credentialStorage.locked ? '<section class="card"><h2>Credential vault locked</h2><p>Background work is paused. Create or unlock your encrypted credential file in Settings.</p><button data-action="open-vault-prompt">Unlock credentials</button></section>' : ""}${content}</div></main></div>${vaultPromptOpen ? vaultDialog() : state.modal ? modal() : ""}`;
 }
-function dashboard() {
-  const counts = {
-    all: state.episodes.length,
-    scheduled: state.episodes.filter((e) => episodeStatus(e) === "Scheduled")
-      .length,
-    progress: state.episodes.filter((e) => episodeStatus(e) === "In progress")
-      .length,
-    attention: state.episodes.filter(
-      (e) => episodeStatus(e) === "Needs attention",
-    ).length,
-  };
-  const filtered = state.episodes
+function filteredEpisodes() {
+  return state.episodes
     .filter(
       (e) =>
         (state.filter === "all" ||
@@ -240,6 +230,36 @@ function dashboard() {
           .includes(state.query.toLowerCase()),
     )
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+function updateEpisodeResults() {
+  const results = root.querySelector<HTMLElement>("#episode-results");
+  if (!results) return;
+  const episodes = filteredEpisodes();
+  results.innerHTML = episodeRows(episodes);
+  const count = root.querySelector("#episode-count");
+  if (count)
+    count.textContent = `${episodes.length} episode${episodes.length === 1 ? "" : "s"}`;
+  restoreThumbnails();
+}
+function restoreThumbnails() {
+  for (const slot of root.querySelectorAll<HTMLElement>(
+    "[data-thumbnail-id]",
+  )) {
+    const url = thumbnailUrls.get(slot.dataset.thumbnailId!);
+    if (url) showThumbnail(slot, url);
+  }
+}
+function dashboard() {
+  const counts = {
+    all: state.episodes.length,
+    scheduled: state.episodes.filter((e) => episodeStatus(e) === "Scheduled")
+      .length,
+    progress: state.episodes.filter((e) => episodeStatus(e) === "In progress")
+      .length,
+    attention: state.episodes.filter(
+      (e) => episodeStatus(e) === "Needs attention",
+    ).length,
+  };
   return `<div class="eyebrow">Your publishing workspace</div><div class="heading"><div><h1>Episodes</h1><p class="subtitle">One place to prepare, synchronize, and schedule your episodes.</p></div><button class="primary" data-action="new">${icon("plus")} New episode</button></div><div class="stats">${[
     ["Total episodes", counts.all, "Across your three series", "grid"],
     [
@@ -262,7 +282,7 @@ function dashboard() {
     )
     .join(
       "",
-    )}</div><div class="banner">${icon("info")}<div><strong>Your desktop workspace is ready.</strong> Connect your accounts in Settings. Uploads and synchronization run as persistent Rust background jobs. <a data-action="investigation" href="#">View investigation ↗</a></div></div><section class="panel"><div class="toolbar"><div class="tabs" role="group" aria-label="Filter episodes">${[
+    )}</div><section class="panel"><div class="toolbar"><div class="tabs" role="group" aria-label="Filter episodes">${[
     ["all", "All episodes"],
     ["main", "Main podcast"],
     ["parsha", "Parsha in Five"],
@@ -275,7 +295,7 @@ function dashboard() {
     )
     .join(
       "",
-    )}</div><label class="search">${icon("search")}<input id="episode-search" type="search" aria-label="Search episodes" placeholder="Search episodes…" value="${esc(state.query)}"></label></div><div id="episode-results">${episodeRows(filtered)}</div><div class="table-footer"><span>${filtered.length} episode${filtered.length === 1 ? "" : "s"}</span><span>Changes save automatically</span></div></section><div class="footnote">${icon("leaf")} Less repetition. More time for the message.</div>`;
+    )}</div><label class="search">${icon("search")}<input id="episode-search" type="search" aria-label="Search episodes" placeholder="Search episodes…" value="${esc(state.query)}"></label></div><div id="episode-results"></div><div class="table-footer"><span id="episode-count"></span><span>Changes save automatically</span></div></section><div class="footnote">${icon("leaf")} Less repetition. More time for the message.</div>`;
 }
 function episodeRows(episodes) {
   if (!episodes.length)
@@ -574,12 +594,8 @@ function render() {
         ? settingsScreen()
         : dashboard(),
   );
-  for (const slot of root.querySelectorAll<HTMLElement>(
-    "[data-thumbnail-id]",
-  )) {
-    const url = thumbnailUrls.get(slot.dataset.thumbnailId!);
-    if (url) showThumbnail(slot, url);
-  }
+  if (state.screen === "episodes") updateEpisodeResults();
+  else restoreThumbnails();
   if (vaultPromptOpen)
     root.querySelector<HTMLInputElement>(".vault-dialog input")?.focus();
   else if (state.modal)
@@ -1106,18 +1122,7 @@ root.addEventListener("input", (event) => {
   if (input.dataset.field) edit(input.dataset.field, input.value);
   else if (input.id === "episode-search") {
     state.query = input.value;
-    const matches = state.episodes.filter(
-      (e) =>
-        (state.filter === "all" ||
-          state.filter === e.series ||
-          (state.filter === "attention" &&
-            episodeStatus(e) === "Needs attention")) &&
-        `${e.title} ${e.number} ${SERIES[e.series].name}`
-          .toLowerCase()
-          .includes(state.query.toLowerCase()),
-    );
-    document.querySelector("#episode-results")!.innerHTML =
-      episodeRows(matches);
+    updateEpisodeResults();
   } else if (input.dataset.setting || input.dataset.config) {
     if (input.dataset.setting)
       (state.settings as unknown as Record<string, unknown>)[

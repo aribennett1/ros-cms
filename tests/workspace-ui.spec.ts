@@ -4,9 +4,10 @@ async function fixture(
   encryptedFile = true,
   initiallyLocked = encryptedFile,
   requireConnection = false,
+  withThumbnail = false,
 ) {
   await page.addInitScript(
-    ({ encryptedFile, initiallyLocked, requireConnection }) => {
+    ({ encryptedFile, initiallyLocked, requireConnection, withThumbnail }) => {
       const storage = { encryptedFile, locked: initiallyLocked };
       const calls = [];
       const series = Object.fromEntries(
@@ -62,7 +63,15 @@ async function fixture(
           createdAt: "2026-12-15T00:00:00Z",
           updatedAt: "2026-12-15T00:00:00Z",
           revision: 0,
-          media: {},
+          media: withThumbnail
+            ? {
+                thumbnail: {
+                  name: "fixture.png",
+                  path: "/fixture.png",
+                  size: 68,
+                },
+              }
+            : {},
           remote: {},
           operations: {},
           submitted: null,
@@ -144,6 +153,8 @@ async function fixture(
             if (command === "plugin:event|listen") return callbackId;
             if (command === "get_settings") return structuredClone(settings);
             if (command === "list_episodes") return structuredClone(episodes);
+            if (command === "thumbnail_preview")
+              return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=";
             if (command === "credential_storage_status") return { ...storage };
             if (command === "save_settings") {
               Object.assign(settings, structuredClone(args.settings));
@@ -191,7 +202,7 @@ async function fixture(
         },
       });
     },
-    { encryptedFile, initiallyLocked, requireConnection },
+    { encryptedFile, initiallyLocked, requireConnection, withThumbnail },
   );
   await page.goto("/");
 }
@@ -446,4 +457,30 @@ test("Squarespace retry repairs verification before resuming the saved operation
   expect(commands.indexOf("ensure_squarespace_connection")).toBeLessThan(
     commands.indexOf("retry_operation"),
   );
+});
+
+test("episode thumbnails survive searching and clearing results", async ({
+  page,
+}) => {
+  await fixture(page, true, false, false, true);
+  const thumbnail = page.locator(
+    '#episode-results [data-thumbnail-id="local-episode"] img',
+  );
+  await expect(thumbnail).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Search episodes" });
+  await search.fill("Local");
+  await expect(thumbnail).toBeVisible();
+  await expect(page.locator("#episode-count")).toHaveText("1 episode");
+  await search.fill("no matching title");
+  await expect(
+    page.getByText("No matching episodes", { exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("#episode-count")).toHaveText("0 episodes");
+  await search.fill("");
+  await expect(thumbnail).toBeVisible();
+  await expect(page.locator("#episode-count")).toHaveText("1 episode");
+  const calls = await page.evaluate(() => window["__workspaceCalls"]);
+  expect(
+    calls.filter((call) => call.command === "thumbnail_preview"),
+  ).toHaveLength(1);
 });
