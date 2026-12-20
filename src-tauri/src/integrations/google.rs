@@ -616,11 +616,6 @@ pub async fn metadata(
                 "Video is already public; review in YouTube Studio",
             ));
         }
-        if video["processingDetails"]["processingStatus"] != "succeeded" {
-            return Err(Failure::waiting(
-                "YouTube is still processing; the schedule will be applied automatically",
-            ));
-        }
         json_request(
             state,
             "youtube",
