@@ -398,7 +398,7 @@ fn lecture_payload(submission: &TorahSubmission, thumbnail: Value) -> Value {
                 .map(|zone| dt.with_timezone(&zone).format("%Y-%m-%d").to_string())
         })
         .unwrap_or_else(|| recorded.chars().take(10).collect());
-    let mut payload = json!({"title":s.title,"desc":s.description,"title_rtl":false,"date_recorded":recorded_date,"speaker":c.speaker,"language":c.language,"category":c.category,"projects":c.projects,"on_recent_list":true,"shouldSkipIntro":c.should_skip_intro,"shouldApplyWatermark":c.should_apply_watermark,"shouldBeHd":c.should_be_hd,"is_not_discoverable":false,"is_short":false,"FILE_photo":thumbnail,"isJAThumbnail":false,"isTAThumbnail":true});
+    let mut payload = json!({"title":s.title,"desc":s.description,"title_rtl":false,"date_recorded":recorded_date,"speaker":c.speaker,"language":c.language,"category":c.category,"projects":c.projects,"on_recent_list":true,"is_not_discoverable":false,"is_only_watchable_by_female":false,"shabbaton_year":null,"is_short":false,"event_speakers":[],"dedications":[],"FILE_photo":thumbnail,"isJAThumbnail":false,"isTAThumbnail":true});
     if let Some(series) = c.series {
         payload["series"] = json!(series);
     }
@@ -1018,6 +1018,59 @@ mod tests {
         assert!(db.get(&e.id).unwrap().submitted.is_none());
         server.await.unwrap();
     }
+    // Captured browser submission; only the thumbnail bytes/ID are replaced.
+    #[tokio::test]
+    async fn submission_matches_browser_har_payloads() {
+        let captured: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/torah-submission.json"))
+                .unwrap();
+        let (_dir, db, e, settings) = prepared();
+        let mut job = authorize(&db, &e, &settings);
+        let mut saved = db.get(&e.id).unwrap();
+        let submission = saved.torah_submission.as_mut().unwrap();
+        let expected = &captured["lecture"];
+        submission.snapshot.title = expected["title"].as_str().unwrap().into();
+        submission.snapshot.description = expected["desc"].as_str().unwrap().into();
+        submission.snapshot.publication =
+            Some(expected["publish_by_date"].as_str().unwrap().into());
+        submission.snapshot.recorded_at = submission.snapshot.publication.clone();
+        submission.snapshot.timezone = "America/New_York".into();
+        submission.snapshot.config = TorahConfig {
+            category: 102,
+            ..Default::default()
+        };
+        assert_eq!(
+            lecture_payload(submission, expected["FILE_photo"].clone()),
+            *expected
+        );
+
+        // Resume the created lecture and verify the captured processing request.
+        submission.lecture_id = Some("500347".into());
+        submission.stage = "Lecture created".into();
+        submission.snapshot.upload_id = "1dff10d4-d0b9-4191-9a37-5ff02d2cfc88".into();
+        job.fingerprint = fingerprint(&submission.snapshot);
+        let (client, _, server) = fixture(vec![
+            login(r#"{"token":"fixture-token"}"#),
+            get(
+                "/uploads/1dff10d4-d0b9-4191-9a37-5ff02d2cfc88",
+                json!({"upload_completed":1}),
+            ),
+            get(
+                "/admin/lectures/500347",
+                json!({"id":500347,"publish_by_date":expected["publish_by_date"]}),
+            ),
+            post(
+                "/uploads/1dff10d4-d0b9-4191-9a37-5ff02d2cfc88/publish",
+                200,
+                json!({"success":true}),
+                captured["publish"].clone(),
+            ),
+        ])
+        .await;
+        submit(&client, &db, &mut job, &saved).await.unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn new_scheduled_lecture_uses_publish_by_date_without_requiring_series_readback() {
         let (_dir, db, mut e, mut settings) = prepared();

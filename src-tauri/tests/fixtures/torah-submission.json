@@ -1,0 +1,34 @@
+{
+  "lecture": {
+    "title": "Merry Nittel Nach",
+    "title_rtl": false,
+    "date_recorded": "2026-12-21",
+    "speaker": 256,
+    "language": 1,
+    "category": 102,
+    "projects": [1],
+    "desc": "Sponsored By: Yechiel Hirth\nThank you for your podcast! Thank you for always being real!\n\n🟢 Join the Rabbi Orlofsky Show WhatsApp group:\nhttps://tinyurl.com/rabbiOrlofsky\n\n✉️ Submit a question to Rabbi Orlofsky:\nrabbiorlofsky.com/qa\n\n🎙️ Sponsor an episode:\nrabbiorlofsky.com/sponsor\n\n☕ Support the show:\nhttps://buymeacoffee.com/rabbiorlofsky\n\n🛍️ Official Merch:\nrabbiorlofsky.com/merch\n\n📞 Rabbi Orlofsky Hotline: 605-313-4799\n\n📲 @realrabbiorlofsky on Instagram | @rabbidovidorlofsky on TikTok | @rabbiorlofsky on Facebook | @RabbiOrlofsky on X\n\nFor videography bookings, contact Yaakov Shlomo on WhatsApp: +972 55-551-6236\n\n#therabbiorlofskyshow #Torah #Jewish #jewishpodcast #RabbiOrlofsky #JewishInspiration #JewishWisdom",
+    "on_recent_list": true,
+    "is_not_discoverable": false,
+    "is_only_watchable_by_female": false,
+    "shabbaton_year": null,
+    "is_short": false,
+    "event_speakers": [],
+    "FILE_photo": {
+      "id": "fixture-thumbnail",
+      "data": "data:image/jpeg;base64,Zml4dHVyZQ==",
+      "URL": "",
+      "name": "358 Thumbnail.jpg"
+    },
+    "isJAThumbnail": false,
+    "isTAThumbnail": true,
+    "publish_by_date": "2026-12-21T14:00:00.000Z",
+    "dedications": []
+  },
+  "publish": {
+    "lectureId": 500347,
+    "shouldApplyWatermark": true,
+    "shouldBeHd": false,
+    "shouldSkipIntro": false
+  }
+}
