@@ -11,7 +11,8 @@ use tauri::Emitter;
 fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
-        "driveVideoSharing" | "torahIngest" => e.remote.get("driveVideo").map(|r| r.id.clone()),
+        "driveVideoSharing" => e.remote.get("driveVideo").map(|r| r.id.clone()),
+        "torahIngest" => torah_workflow::ingest_fingerprint(e, s),
         "torahSubmit" => torah_workflow::submission_fingerprint(e),
         "squarespace" => Some(crate::integrations::squarespace_plan::draft_fingerprint(
             e, s,
@@ -84,17 +85,28 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
         }
     }
     if enabled.iter().any(|p| p == "torah") {
-        if let Some(video) = e
-            .remote
-            .get("driveVideo")
-            .filter(|r| r.verified && r.deleted_at.is_none())
-        {
+        if let Some(video) = e.remote.get("driveVideo").filter(|r| {
+            r.verified
+                && r.deleted_at.is_none()
+                && e.media
+                    .get("video")
+                    .is_none_or(|m| m.identity == r.identity)
+        }) {
             if !video.shared {
                 ops.push("driveVideoSharing");
-            } else if !e
-                .remote
-                .get("torahUpload")
-                .is_some_and(|r| r.verified && r.identity == video.id)
+            } else if e
+                .torah_submission
+                .as_ref()
+                .is_none_or(|sub| sub.stage == "Submitted")
+                && (!e
+                    .remote
+                    .get("torahUpload")
+                    .is_some_and(|r| r.verified && r.identity == video.id)
+                    || (!torah_changed_fields(e, s).is_empty()
+                        && e.submitted.is_some()
+                        && e.remote.get("torahUpload").is_none_or(|r| {
+                            Some(r.object_name.clone()) != torah_workflow::ingest_fingerprint(e, s)
+                        })))
             {
                 ops.push("torahIngest");
             }

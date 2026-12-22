@@ -1,6 +1,44 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import type { EpisodeView } from "../src/types/EpisodeView";
+import type { Media } from "../src/types/Media";
+import type { Resource } from "../src/types/Resource";
+import type { Operation } from "../src/types/Operation";
+import type { TorahSnapshot } from "../src/types/TorahSnapshot";
 
-async function desktopFixture(page, ready = true, thumbnail = false) {
+type FixtureEpisode = Omit<
+  EpisodeView,
+  "squarespace" | "media" | "remote" | "operations" | "torahSubmission"
+> & {
+  media: Record<string, Pick<Media, "name" | "size"> & Partial<Media>>;
+  remote: Record<string, Pick<Resource, "id" | "verified"> & Partial<Resource>>;
+  operations: Record<
+    string,
+    Pick<Operation, "status" | "message"> & Partial<Operation>
+  >;
+  torahSubmission: {
+    snapshot: Pick<TorahSnapshot, "title" | "description" | "publication">;
+    stage: string;
+    lectureId?: string;
+  } | null;
+};
+type DragPayload = { paths: string[]; position: { x: number; y: number } };
+type FixtureCallback = (event: { payload: DragPayload }) => void;
+type FixtureInvoke = (
+  command: string,
+  args?: Record<string, unknown>,
+) => Promise<unknown>;
+declare global {
+  interface Window {
+    __ipcCalls: string[];
+    __emitMediaDrag: (type: string, payload: DragPayload) => void;
+    __TAURI_INTERNALS__: {
+      invoke: FixtureInvoke;
+      transformCallback: (handler: FixtureCallback) => number;
+    };
+  }
+}
+
+async function desktopFixture(page: Page, ready = true, thumbnail = false) {
   await page.addInitScript(
     ({ ready, thumbnail }) => {
       const now = "2026-12-15T00:00:00Z";
@@ -37,7 +75,7 @@ async function desktopFixture(page, ready = true, thumbnail = false) {
         series,
         accounts: {},
       };
-      const e = {
+      const e: FixtureEpisode = {
         id: "episode-1",
         series: "main",
         title: "Reviewed episode",
@@ -51,6 +89,9 @@ async function desktopFixture(page, ready = true, thumbnail = false) {
         recordedTime: "",
         publishAt: null,
         sponsorship: "",
+        showNotes: "",
+        torahCategory: null,
+        torahSubcategory: null,
         descriptionOverride: null,
         slugOverride: null,
         createdAt: now,
@@ -78,6 +119,7 @@ async function desktopFixture(page, ready = true, thumbnail = false) {
           filename: "episode.mp3",
           objectName: "episode.mp3",
           description: "First line\nSecond line",
+          squarespaceBlurb: "",
           audioUrl: "",
           suggestedAudioUrl: "https://example.invalid/episode.mp3",
           youtubeUrl: "",
@@ -96,32 +138,35 @@ async function desktopFixture(page, ready = true, thumbnail = false) {
           lectureId: null,
         },
       };
-      const calls = [];
+      const calls: string[] = [];
       let authorized = false;
-      const callbacks = {};
-      const listeners = {};
+      const callbacks: Record<number, FixtureCallback> = {};
+      const listeners: Record<string, number> = {};
       let callbackId = 0;
       Object.assign(window, {
         isTauri: true,
         __ipcCalls: calls,
-        __emitMediaDrag: (type, payload) =>
+        __emitMediaDrag: (type: string, payload: DragPayload) =>
           callbacks[listeners[`tauri://drag-${type}`]]({ payload }),
         __TAURI_INTERNALS__: {
-          transformCallback: (handler) => {
+          transformCallback: (handler: FixtureCallback) => {
             callbacks[++callbackId] = handler;
             return callbackId;
           },
-          invoke: async (command, args) => {
+          invoke: async (
+            command: string,
+            args: Record<string, unknown> = {},
+          ) => {
             calls.push(command);
             if (command === "credential_storage_status")
               return { encryptedFile: true, locked: false };
             let result;
             if (command === "plugin:event|listen") {
-              listeners[args.event] = args.handler;
+              listeners[String(args.event)] = Number(args.handler);
               result = 1;
             } else if (command === "select_media") {
-              e.media[args.kind] = {
-                name: args.path.split("/").pop(),
+              e.media[String(args.kind)] = {
+                name: String(args.path).split("/").pop() || "",
                 size: 1024,
               };
               result = e;
@@ -206,6 +251,66 @@ test("only Submit authorizes the final workflow, and it cannot be double-clicked
     ),
   ).toBe(1);
 });
+test("completed lecture edits keep Submit and show the current review", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.evaluate(() => {
+    const internals = window["__TAURI_INTERNALS__"];
+    const invoke = internals.invoke;
+    internals.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (["list_episodes", "update_episode"].includes(command)) {
+        const e = (
+          command === "list_episodes" ? (result as FixtureEpisode[])[0] : result
+        ) as FixtureEpisode;
+        e.submitted = { lectureId: "500181" };
+        e.torahSubmission = {
+          snapshot: {
+            title: "Previously submitted title",
+            description: "Old description",
+            publication: null,
+          },
+          stage: "Submitted",
+          lectureId: "500181",
+        };
+        e.torah.ready = true;
+        e.torah.stage = "Submitted";
+        e.torah.lectureId = "500181";
+        e.torah.changedFields = ["title"];
+      }
+      return result;
+    };
+  });
+  await page.locator('[data-field="title"]').fill("Replacement title");
+  await expect(page.locator("#submission-preview .preview")).toContainText(
+    "Replacement title",
+  );
+  await expect(page.locator("#submission-preview .preview")).not.toContainText(
+    "Previously submitted title",
+  );
+  await expect(
+    page.getByText("Edits awaiting submission: title.", { exact: false }),
+  ).toBeVisible();
+  const submit = page.getByRole("button", {
+    name: "Submit to Torah Anytime",
+    exact: true,
+  });
+  await expect(submit).toBeEnabled();
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(0);
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () => window["__ipcCalls"].filter((c) => c === "submit_torah").length,
+    ),
+  ).toBe(1);
+});
+
 test("Submit stays disabled while ingestion is incomplete", async ({
   page,
 }) => {
@@ -236,7 +341,8 @@ for (const platform of ["MacIntel", "Win32"]) {
     const row = page.locator('[data-drop-kind="audio"]');
     await row.scrollIntoViewIfNeeded();
     const box = await row.boundingBox();
-    const emit = async (type, paths) =>
+    if (!box) throw new Error("The audio drop row has no bounding box.");
+    const emit = async (type: string, paths: string[]) =>
       page.evaluate(
         ({ type, paths, box }) => {
           window.__emitMediaDrag(type, {
@@ -295,7 +401,9 @@ test("remote status inspection does not authorize or retry a submission", async 
       }
       const result = await original(command, args);
       if (command === "list_episodes" || command === "update_episode") {
-        const episode = command === "list_episodes" ? result[0] : result;
+        const episode = (
+          command === "list_episodes" ? (result as FixtureEpisode[])[0] : result
+        ) as FixtureEpisode;
         episode.operations.torahSubmit = {
           status: "Failed",
           message:

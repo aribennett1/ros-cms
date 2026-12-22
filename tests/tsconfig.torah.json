@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "types": ["node"]
+  },
+  "include": ["torah-ui.spec.ts"]
+}

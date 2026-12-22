@@ -544,6 +544,12 @@ pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> 
     crate::torah_topics::validate(config.category, config.subcategory)?;
     Ok(config)
 }
+pub fn torah_publication(e: &Episode) -> Option<String> {
+    e.publish_at.clone().filter(|when| {
+        e.submitted.is_none()
+            || chrono::DateTime::parse_from_rfc3339(when).is_ok_and(|time| time > Utc::now())
+    })
+}
 pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     if !s.series[&e.series].enabled.iter().any(|p| p == "torah") {
         return Err("Torah Anytime is disabled for this series.".into());
@@ -576,9 +582,10 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
         return Err("Wait for the selected replacement video to finish uploading to Drive.".into());
     }
     if let Some(when) = &e.publish_at {
-        if chrono::DateTime::parse_from_rfc3339(when)
-            .map(|time| time.timestamp() <= Utc::now().timestamp())
-            .unwrap_or(true)
+        if e.submitted.is_none()
+            && chrono::DateTime::parse_from_rfc3339(when)
+                .map(|time| time.timestamp() <= Utc::now().timestamp())
+                .unwrap_or(true)
         {
             return Err("Choose a future native publication time, or clear the date to submit for immediate processing.".into());
         }
@@ -588,6 +595,13 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
         .get("torahUpload")
         .filter(|r| r.verified && r.identity == video.id)
         .ok_or("Wait for Torah Anytime to finish importing the Drive video.")?;
+    if e.submitted.is_some()
+        && !torah_changed_fields(e, s).is_empty()
+        && upload.object_name
+            != crate::integrations::torah_workflow::ingest_fingerprint(e, s).unwrap_or_default()
+    {
+        return Err("Wait for Torah Anytime to import the edited episode from Drive.".into());
+    }
     let thumbnail = e
         .media
         .get("thumbnail")
@@ -606,7 +620,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     Ok(TorahSnapshot {
         title: e.title.trim().to_owned(),
         description: d.description,
-        publication: e.publish_at.clone(),
+        publication: torah_publication(e),
         recorded_at,
         timezone: e.timezone.clone(),
         config,
@@ -615,26 +629,27 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
         thumbnail,
     })
 }
-pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
+pub fn torah_changed_fields(e: &Episode, s: &Settings) -> Vec<String> {
     let d = derive(e, s);
-    let snapshot = torah_snapshot(e, s);
-    let mut reasons = Vec::new();
-    if e.torah_submission.is_none() {
-        if let Err(error) = &snapshot {
-            reasons.push(error.clone())
-        }
-    }
     let mut changes = Vec::new();
     if let Some(submission) = &e.torah_submission {
         let old = &submission.snapshot;
         for (field, changed) in [
-            ("title", d.title != old.title),
+            ("title", e.title.trim() != old.title),
             ("description", d.description != old.description),
-            ("publication", e.publish_at != old.publication),
+            (
+                "publication",
+                e.publish_at != old.publication && torah_publication(e) != old.publication,
+            ),
             ("timezone", e.timezone != old.timezone),
             (
                 "video",
-                e.remote.get("driveVideo").map(|r| &r.id) != Some(&old.drive_video_id),
+                e.remote.get("driveVideo").map(|r| &r.id) != Some(&old.drive_video_id)
+                    || e.media.get("video").is_some_and(|m| {
+                        e.remote
+                            .get("driveVideo")
+                            .is_none_or(|r| r.identity != m.identity)
+                    }),
             ),
             (
                 "thumbnail",
@@ -653,7 +668,39 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
                 changes.push(field.into())
             }
         }
-        reasons.push(if submission.stage=="Submitted"{"This episode has already been submitted."}else{"A submission is already authorized. Resume its existing operation instead of submitting again."}.into());
+    }
+    changes
+}
+pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
+    let d = derive(e, s);
+    let snapshot = torah_snapshot(e, s);
+    let mut reasons = Vec::new();
+    if e.torah_submission.is_none() {
+        if let Err(error) = &snapshot {
+            reasons.push(error.clone())
+        }
+    }
+    if e.submitted.is_some() && e.torah_submission.is_none() {
+        reasons.push("The existing lecture ID and submission snapshot are missing. Inspect Torah Anytime before replacing it.".into());
+    }
+    let changes = torah_changed_fields(e, s);
+    if let Some(submission) = &e.torah_submission {
+        if submission.stage == "Submitted" {
+            if changes.is_empty() {
+                reasons.push(
+                    "This episode has already been submitted. Edit it to prepare a replacement."
+                        .into(),
+                );
+            }
+            if submission.lecture_id.is_none() {
+                reasons.push("The existing lecture ID is missing. Inspect Torah Anytime before replacing it.".into());
+            }
+            if let Err(error) = &snapshot {
+                reasons.push(error.clone());
+            }
+        } else {
+            reasons.push("A submission is already authorized. Resume its existing operation instead of submitting again.".into());
+        }
     }
     TorahPreview {
         ready: reasons.is_empty(),
@@ -661,7 +708,7 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
         changed_fields: changes,
         title: e.title.trim().to_owned(),
         description: d.description,
-        publication: e.publish_at.clone(),
+        publication: torah_publication(e),
         stage: e
             .torah_submission
             .as_ref()
