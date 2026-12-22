@@ -89,6 +89,35 @@ impl Database {
         c.execute("INSERT INTO squarespace_templates VALUES(?1,?2,?3) ON CONFLICT(collection_id) DO UPDATE SET item_id=excluded.item_id,document=excluded.document",params![collection,item,serde_json::to_string(document).map_err(|_| "Invalid template")?]).map_err(|_| "Cannot save local template inspection")?;
         Ok(())
     }
+    // Persist the removal intent before remote calls so queued uploads cannot race
+    // cleanup, including after a restart or a partially successful deletion.
+    pub fn begin_removal(&self, id: &str) -> Result<Episode> {
+        let mut c = self.0.lock().map_err(|_| "Database lock failed")?;
+        let tx = c.transaction().map_err(|_| "Cannot start removal")?;
+        let running: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE episode_id=?1 AND state='Running')",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Cannot check active uploads")?;
+        if running {
+            return Err(
+                "This episode has an operation running. Wait for it to finish, then remove it."
+                    .into(),
+            );
+        }
+        let raw: String = tx
+            .query_row("SELECT document FROM episodes WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "Episode not found")?;
+        let episode = serde_json::from_str(&raw).map_err(|_| "Episode data is corrupted")?;
+        tx.execute("INSERT OR IGNORE INTO episode_removals VALUES(?1)", [id])
+            .map_err(|_| "Cannot pause episode for removal")?;
+        tx.commit().map_err(|_| "Cannot start removal")?;
+        Ok(episode)
+    }
     pub fn remove_local(&self, id: &str) -> Result<()> {
         let mut c = self.0.lock().map_err(|_| "Database lock failed")?;
         let tx = c.transaction().map_err(|_| "Cannot start local removal")?;
@@ -216,11 +245,37 @@ mod tests {
         db.queue(&e, "youtube", "x".into()).unwrap();
         let mut job = db.claim().unwrap().unwrap();
         assert!(db.remove_local(&e.id).unwrap_err().contains("running"));
+        assert!(db.begin_removal(&e.id).unwrap_err().contains("running"));
         assert!(db.get(&e.id).is_ok());
         job.state = "Failed".into();
         db.save_job(&job).unwrap();
         db.remove_local(&e.id).unwrap();
         assert!(db.get(&e.id).is_err());
+    }
+    #[test]
+    fn drive_removal_pauses_jobs_across_restart_until_local_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let e = Episode::new("qa", None, "UTC").unwrap();
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert(&e).unwrap();
+            db.queue(&e, "driveVideo", "video".into()).unwrap();
+            db.begin_removal(&e.id).unwrap();
+            assert!(db.claim().unwrap().is_none());
+        }
+        let db = Database::open(&path).unwrap();
+        db.queue(&e, "driveThumbnail", "thumbnail".into()).unwrap();
+        assert!(db.claim().unwrap().is_none());
+        assert!(db.begin_removal(&e.id).is_ok());
+        db.remove_local(&e.id).unwrap();
+        assert!(db.get(&e.id).is_err());
+        let remaining: i64 =
+            db.0.lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM episode_removals", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(remaining, 0);
     }
     #[test]
     fn reopen_and_update_latest() {

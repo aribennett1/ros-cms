@@ -73,7 +73,7 @@ cargo test --manifest-path src-tauri/Cargo.toml chrome_smoke -- --ignored --test
 
 These use isolated headless profiles and local fixtures, without real Google/Squarespace credentials. The simultaneous check requires Chrome and Rust to issue overlapping HTTP requests. Live account verification must still be performed through Settings; neither cookie capture nor unit-test success alone establishes that your normal browser and CMS can use Squarespace together.
 
-The episode editor supports **Remove from this Mac…** to remove local records and queued jobs while retaining remote uploads and source media. Settings offers an **encrypted credential file** unlocked once per app session. See [setup.md](setup.md).
+The episode editor supports **Remove from this Mac…** to permanently delete the episode’s staged Drive video and thumbnail (including files in Trash), then remove local records and queued jobs. Published posts, other platform uploads, and source media are retained. Settings offers an **encrypted credential file** unlocked once per app session. See [setup.md](setup.md).
 
 Full show notes/video descriptions and the short Squarespace sponsorship blurb are separate. Squarespace's duplication rules, collection IDs, preserved footer, preview, and read-only template inspector are documented in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). Main-show duplication, block mapping, thumbnail replacement, and scheduled save/readback are implemented from the supplied HAR, behind an explicit **Schedule main episode on Squarespace** action. Live response handling still needs verification; Other-series writes remain unfinished.
 

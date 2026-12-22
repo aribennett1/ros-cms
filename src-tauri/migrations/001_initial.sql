@@ -17,3 +17,5 @@ CREATE TABLE IF NOT EXISTS sync_diagnostics (
  id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, episode_id TEXT NOT NULL,
  operation TEXT NOT NULL, event TEXT NOT NULL, details TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS episode_removals (episode_id TEXT PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE);

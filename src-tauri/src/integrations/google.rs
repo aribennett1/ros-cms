@@ -859,6 +859,292 @@ pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
     Ok(())
 }
 
+// Reuses the permanent files.delete cleanup introduced in 9056870, moved from
+// Torah Anytime submission to explicit episode removal and extended to thumbnails.
+pub async fn cleanup_for_removal(state: &AppState, e: &Episode) -> Outcome<()> {
+    let mut targets = Vec::new();
+    fn collect<'a>(r: &'a Resource, targets: &mut Vec<&'a Resource>) {
+        if !r.id.is_empty() {
+            targets.push(r);
+        }
+        for previous in &r.previous {
+            collect(previous, targets);
+        }
+    }
+    for key in ["driveVideo", "driveThumbnail"] {
+        if let Some(resource) = e.remote.get(key) {
+            let mut resources = Vec::new();
+            collect(resource, &mut resources);
+            targets.extend(resources.into_iter().map(|r| (key, r)));
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let access = token(state, "drive").await?;
+    for (key, resource) in targets {
+        cleanup_drive_resource(
+            &state.http,
+            &access,
+            "https://www.googleapis.com/drive/v3",
+            &state.db,
+            key,
+            resource,
+            e,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_drive_resource(
+    http: &reqwest::Client,
+    access: &str,
+    api: &str,
+    db: &crate::storage::Database,
+    key: &str,
+    resource: &Resource,
+    e: &Episode,
+) -> Outcome<()> {
+    if resource.id.is_empty() {
+        return Ok(());
+    }
+    let kind = if key == "driveVideo" {
+        "video"
+    } else {
+        "thumbnail"
+    };
+    let mime_prefix = if kind == "video" { "video/" } else { "image/" };
+    let file_id = resource.id.clone();
+    let file_url = format!(
+        "{api}/files/{}?supportsAllDrives=true",
+        urlencoding::encode(&file_id)
+    );
+    let metadata = http
+        .get(format!("{file_url}&fields=id,mimeType,appProperties"))
+        .bearer_auth(access)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| {
+            Failure::transient(
+                "Could not verify the Drive cleanup target. Check connectivity and retry cleanup.",
+            )
+        })?;
+    // A previous removal attempt may have deleted this ID before the app stopped.
+    if metadata.status() == reqwest::StatusCode::NOT_FOUND {
+        return record_drive_resource_deleted(db, &e.id, key, &file_id);
+    }
+    let metadata = super::response(Ok(metadata)).await?;
+    let metadata: Value = metadata.json().await.map_err(|_| {
+        Failure::permanent("Drive returned invalid cleanup metadata. No file was deleted.")
+    })?;
+    if metadata["id"].as_str() != Some(&file_id)
+        || metadata["appProperties"]["episodeId"].as_str() != Some(&e.id)
+        || metadata["appProperties"]["kind"] != kind
+        || !metadata["mimeType"]
+            .as_str()
+            .is_some_and(|mime| mime.starts_with(mime_prefix))
+    {
+        return Err(Failure::permanent("Drive ownership/type metadata does not match this episode's staged media. No file was deleted."));
+    }
+    // files.delete permanently removes only this ID. Never empty the user's Trash.
+    let response=http.delete(&file_url).bearer_auth(access).timeout(std::time::Duration::from_secs(30)).send().await.map_err(|_|Failure::transient("Drive deletion response was interrupted. Retry cleanup to check the same file; the local episode is retained."))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return record_drive_resource_deleted(db, &e.id, key, &file_id);
+    }
+    super::response(Ok(response)).await?;
+    let checked=http.get(format!("{file_url}&fields=id")).bearer_auth(access).timeout(std::time::Duration::from_secs(30)).send().await.map_err(|_|Failure::transient("Drive deletion was accepted, but verification failed. Retry cleanup by removing the episode again."))?;
+    if checked.status() != reqwest::StatusCode::NOT_FOUND {
+        super::response(Ok(checked)).await?;
+        return Err(Failure::transient(
+            "The Drive file is still accessible. Retry removing the episode.",
+        ));
+    }
+    record_drive_resource_deleted(db, &e.id, key, &file_id)
+}
+fn record_drive_resource_deleted(
+    db: &crate::storage::Database,
+    episode_id: &str,
+    key: &str,
+    file_id: &str,
+) -> Outcome<()> {
+    db.update(episode_id, |e| {
+        let resource = e
+            .remote
+            .get_mut(key)
+            .and_then(|r| r.find_mut(file_id))
+            .ok_or("The deleted Drive file's local record is missing.")?;
+        resource.deleted_at = Some(Utc::now().to_rfc3339());
+        resource.shared = false;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+    use crate::{
+        integrations::torah_anytime::tests::{http_fixture, Reply},
+        storage::Database,
+    };
+
+    fn reply(method: &'static str, path: &str, status: u16, body: Value) -> Reply {
+        Reply {
+            method,
+            path: path.into(),
+            status,
+            body: if status == 204 {
+                String::new()
+            } else {
+                body.to_string()
+            },
+            bearer: Some("fixture-token"),
+            expected: None,
+        }
+    }
+    fn prepared() -> (tempfile::TempDir, Database, Episode) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db")).unwrap();
+        let mut e = Episode::new("qa", None, "UTC").unwrap();
+        for (key, id) in [("driveVideo", "video"), ("driveThumbnail", "thumbnail")] {
+            e.remote.insert(
+                key.into(),
+                Resource {
+                    id: id.into(),
+                    episode_id: e.id.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        db.insert(&e).unwrap();
+        db.begin_removal(&e.id).unwrap();
+        (dir, db, e)
+    }
+    #[tokio::test]
+    async fn permanently_deletes_video_and_trashed_thumbnail_without_submission() {
+        let (_dir, db, mut e) = prepared();
+        // Missing-file recovery marks trashed files deleted locally; removal must
+        // still permanently delete those IDs from Drive.
+        e.remote.get_mut("driveThumbnail").unwrap().deleted_at = Some(Utc::now().to_rfc3339());
+        let mut replies = Vec::new();
+        for (id, mime) in [("video", "video/mp4"), ("thumbnail", "image/png")] {
+            let path = format!("/files/{id}?supportsAllDrives=true");
+            replies.push(reply("GET", &format!("{path}&fields=id,mimeType,appProperties"), 200,
+                json!({"id":id,"mimeType":mime,"trashed":id == "thumbnail","appProperties":{"episodeId":e.id,"kind":id}})));
+            replies.push(reply("DELETE", &path, 204, Value::Null));
+            replies.push(reply("GET", &format!("{path}&fields=id"), 404, json!({})));
+        }
+        let (api, server) = http_fixture(replies).await;
+        for key in ["driveVideo", "driveThumbnail"] {
+            cleanup_drive_resource(
+                &reqwest::Client::new(),
+                "fixture-token",
+                &api,
+                &db,
+                key,
+                &e.remote[key],
+                &e,
+            )
+            .await
+            .unwrap();
+            assert!(db.get(&e.id).unwrap().remote[key].deleted_at.is_some());
+        }
+        db.remove_local(&e.id).unwrap();
+        assert!(db.get(&e.id).is_err());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn rejects_wrong_ownership_kind_or_mime_without_deleting() {
+        for field in ["episodeId", "kind", "mimeType"] {
+            let (_dir, db, e) = prepared();
+            let mut meta = json!({"id":"video","mimeType":"video/mp4","appProperties":{"episodeId":e.id,"kind":"video"}});
+            if field == "mimeType" {
+                meta[field] = json!("image/png");
+            } else {
+                meta["appProperties"][field] = json!("wrong");
+            }
+            let (api, server) = http_fixture(vec![reply(
+                "GET",
+                "/files/video?supportsAllDrives=true&fields=id,mimeType,appProperties",
+                200,
+                meta,
+            )])
+            .await;
+            assert!(cleanup_drive_resource(
+                &reqwest::Client::new(),
+                "fixture-token",
+                &api,
+                &db,
+                "driveVideo",
+                &e.remote["driveVideo"],
+                &e
+            )
+            .await
+            .is_err());
+            assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+                .deleted_at
+                .is_none());
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn failed_deletion_retains_episode_and_pauses_uploads_for_retry() {
+        let (_dir, db, e) = prepared();
+        db.queue(&e, "driveThumbnail", "thumbnail".into()).unwrap();
+        let path = "/files/video?supportsAllDrives=true";
+        let (api, server) = http_fixture(vec![
+            reply("GET", &format!("{path}&fields=id,mimeType,appProperties"), 200,
+                json!({"id":"video","mimeType":"video/mp4","appProperties":{"episodeId":e.id,"kind":"video"}})),
+            reply("DELETE", path, 403, json!({})),
+        ]).await;
+        assert!(cleanup_drive_resource(
+            &reqwest::Client::new(),
+            "fixture-token",
+            &api,
+            &db,
+            "driveVideo",
+            &e.remote["driveVideo"],
+            &e
+        )
+        .await
+        .is_err());
+        assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+            .deleted_at
+            .is_none());
+        assert!(db.claim().unwrap().is_none());
+        assert!(db.begin_removal(&e.id).is_ok());
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn missing_file_allows_retry_after_interrupted_deletion() {
+        let (_dir, db, e) = prepared();
+        let (api, server) = http_fixture(vec![reply(
+            "GET",
+            "/files/video?supportsAllDrives=true&fields=id,mimeType,appProperties",
+            404,
+            json!({}),
+        )])
+        .await;
+        cleanup_drive_resource(
+            &reqwest::Client::new(),
+            "fixture-token",
+            &api,
+            &db,
+            "driveVideo",
+            &e.remote["driveVideo"],
+            &e,
+        )
+        .await
+        .unwrap();
+        assert!(db.get(&e.id).unwrap().remote["driveVideo"]
+            .deleted_at
+            .is_some());
+        server.await.unwrap();
+    }
+}
+
 #[cfg(test)]
 mod channel_tests {
     use super::*;

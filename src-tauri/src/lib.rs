@@ -131,7 +131,11 @@ async fn check_remote_status(
     Ok("Saved remote details confirmed. This check made no remote changes.".into())
 }
 #[tauri::command]
-fn remove_episode_local(state: State<'_, Arc<AppState>>, id: String) -> Result<()> {
+async fn remove_episode_local(state: State<'_, Arc<AppState>>, id: String) -> Result<()> {
+    let episode = state.db.begin_removal(&id)?;
+    integrations::google::cleanup_for_removal(&state, &episode)
+        .await
+        .map_err(|error| error.message)?;
     state.db.remove_local(&id)?;
     let _ = state.handle.emit("episode-changed", &id);
     Ok(())

@@ -248,12 +248,15 @@ test("vault unlock happens once and password inputs do not survive the operation
     "",
   );
 });
-test("local removal requires its own review and never calls remote deletion", async ({
+test("episode removal reviews permanent Drive cleanup before calling the backend", async ({
   page,
 }) => {
   await fixture(page, false);
   await page.getByText("Local fixture", { exact: true }).click();
   await page.getByRole("button", { name: "Remove from this Mac…" }).click();
+  await expect(
+    page.getByText(/This permanently deletes the staged video and thumbnail/),
+  ).toContainText("including copies in Trash");
   await page.getByRole("button", { name: "Keep episode" }).click();
   expect(
     await page.evaluate(() =>
