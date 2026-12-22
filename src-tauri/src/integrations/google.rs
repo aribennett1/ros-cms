@@ -527,6 +527,15 @@ fn uploaded_resource(
         ..Default::default()
     })
 }
+// Public videos are managed in YouTube; metadata edits must not reschedule them.
+fn pending_schedule<'a>(video: &Value, publication: Option<&'a str>) -> Option<&'a str> {
+    if video["status"]["privacyStatus"] == "public" {
+        None
+    } else {
+        publication
+    }
+}
+
 pub async fn check_metadata(state: &AppState, e: &Episode, job: &crate::jobs::Job) -> Outcome<()> {
     let settings = state.db.settings()?;
     let expected = derive(e, &settings);
@@ -547,7 +556,7 @@ pub async fn check_metadata(state: &AppState, e: &Episode, job: &crate::jobs::Jo
     {
         return Err(Failure::permanent("YouTube video exists; its saved title or description differs from this episode. This check made no changes."));
     }
-    if let Some(wanted) = &e.publish_at {
+    if let Some(wanted) = pending_schedule(actual, e.publish_at.as_deref()) {
         if !actual["status"]["publishAt"]
             .as_str()
             .is_some_and(|when| super::readback::same_instant(wanted, when))
@@ -595,7 +604,7 @@ pub async fn metadata(
         })
     });
     let schedule = if !e.title.is_empty() && thumbnail_ready {
-        e.publish_at.clone()
+        pending_schedule(video, e.publish_at.as_deref()).map(str::to_owned)
     } else {
         None
     };
@@ -610,11 +619,6 @@ pub async fn metadata(
             .unwrap_or(true)
         {
             return Err(Failure::permanent("Publication time must be in the future"));
-        }
-        if video["status"]["privacyStatus"] == "public" {
-            return Err(Failure::permanent(
-                "Video is already public; review in YouTube Studio",
-            ));
         }
         json_request(
             state,
@@ -634,7 +638,7 @@ pub async fn metadata(
             "YouTube metadata readback has not matched yet",
         ));
     }
-    if let Some(when) = &schedule {
+    if let Some(when) = pending_schedule(&checked["items"][0], schedule.as_deref()) {
         if !checked["items"][0]["status"]["publishAt"]
             .as_str()
             .is_some_and(|actual| super::readback::same_instant(when, actual))
@@ -750,6 +754,26 @@ pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
 #[cfg(test)]
 mod channel_tests {
     use super::*;
+    #[test]
+    fn public_videos_ignore_past_and_future_schedules() {
+        let public = json!({"status":{"privacyStatus":"public"}});
+        for when in ["2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z", "invalid"] {
+            assert_eq!(pending_schedule(&public, Some(when)), None);
+        }
+        assert_eq!(pending_schedule(&public, None), None);
+    }
+
+    #[test]
+    fn non_public_videos_retain_schedule_validation_and_confirmation() {
+        for privacy in ["private", "unlisted"] {
+            let video = json!({"status":{"privacyStatus":privacy}});
+            for when in ["2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+                assert_eq!(pending_schedule(&video, Some(when)), Some(when));
+            }
+            assert_eq!(pending_schedule(&video, None), None);
+        }
+    }
+
     #[test]
     fn rejects_wrong_missing_or_ambiguous_channel() {
         assert!(require_channel("UCwanted", "UCother").is_err());
