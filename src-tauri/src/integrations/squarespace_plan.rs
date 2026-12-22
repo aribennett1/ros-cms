@@ -60,22 +60,32 @@ pub fn plan(e: &Episode, s: &Settings, d: &Derived) -> SquarespacePlan {
     if !e.media.contains_key("thumbnail") {
         blockers.push("Choose the new thumbnail.".into());
     }
-    if let Some(error) = &d.schedule_error {
-        blockers.push(error.clone());
-    }
+    // Existing owned posts are read live before writing. Published posts need no schedule.
     if !e
-        .publish_at
-        .as_deref()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .is_some_and(|v| v > chrono::Utc::now())
+        .remote
+        .get("squarespace")
+        .is_some_and(|r| r.episode_id == e.id && r.id != r.identity)
     {
-        blockers.push("Choose a future publication date and time.".into());
+        if let Some(error) = &d.schedule_error {
+            blockers.push(error.clone());
+        }
+        if !e
+            .publish_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .is_some_and(|v| v > chrono::Utc::now())
+        {
+            blockers.push("Choose a future publication date and time.".into());
+        }
+    }
+    if audio.is_some_and(|r| r.object_name != d.object_name) {
+        blockers.push("Wait for the renamed audio and verified tracked URL.".into());
     }
     let mut preserve = vec![
         "Duplicate the existing post; keep its layout and all unedited blocks.".into(),
         "Keep artist, author, subtitle, design settings, and blank source URL.".into(),
         "Replace the Options thumbnail without deleting its source media file.".into(),
-        "Save as Scheduled at the selected publication time and verify the saved state and timestamp.".into(),
+        "Preserve published status and publication time; otherwise save as Scheduled at the selected time. Verify content, state, and timestamp.".into(),
     ];
     if main {
         preserve.push(
@@ -144,6 +154,48 @@ mod tests {
                 assert!(p.episode_number.is_none());
             }
         }
+    }
+    #[test]
+    fn existing_posts_allow_live_status_check_without_schedule_but_wait_for_audio_rename() {
+        let s = Settings::default();
+        let mut e = Episode::new("main", Some(42), "UTC").unwrap();
+        e.title = "Updated title".into();
+        e.publish_at = None;
+        e.date = "invalid".into();
+        let has_time_blocker = |e: &Episode| {
+            plan(e, &s, &derive(e, &s))
+                .blockers
+                .iter()
+                .any(|b| b.contains("publication") || b.contains("date"))
+        };
+        assert!(has_time_blocker(&e));
+        e.remote.insert(
+            "squarespace".into(),
+            Resource {
+                id: "duplicate".into(),
+                identity: "source".into(),
+                episode_id: e.id.clone(),
+                ..Default::default()
+            },
+        );
+        assert!(!has_time_blocker(&e));
+        e.remote.insert(
+            "audio".into(),
+            Resource {
+                object_name: "old-name.mp3".into(),
+                ..Default::default()
+            },
+        );
+        let waiting = |e: &Episode| {
+            plan(e, &s, &derive(e, &s))
+                .blockers
+                .iter()
+                .any(|b| b.contains("renamed audio"))
+        };
+        assert!(waiting(&e));
+        let name = derive(&e, &s).object_name;
+        e.remote.get_mut("audio").unwrap().object_name = name;
+        assert!(!waiting(&e));
     }
     #[test]
     fn actual_audio_bytes_are_decimal_without_formatting() {

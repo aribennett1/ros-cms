@@ -198,7 +198,11 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         {
             "Valid".into()
         } else if job.operation == "squarespace" && job.state == "Completed" {
-            "Scheduled state, publication time, and content verified on Squarespace.".into()
+            if job.result.as_ref().is_some_and(|r| r["stage"] == "Updated") {
+                "Published post updated; content, published status, and original publication time verified on Squarespace.".into()
+            } else {
+                "Scheduled state, publication time, and content verified on Squarespace.".into()
+            }
         } else if job.operation == "audioCleanup" && job.state == "Completed" {
             "Original Backblaze file versions were deleted after verifying the renamed audio copy."
                 .into()
@@ -343,6 +347,7 @@ mod publishing_tests {
                     kind.into(),
                     Resource {
                         id: "bbbbbbbbbbb".into(),
+                        object_name: derive(&e, &s).object_name,
                         identity: kind.into(),
                         verified: true,
                         ..Default::default()

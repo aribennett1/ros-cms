@@ -55,8 +55,11 @@ pub(super) fn main_draft(mut post: Value, source: &str, plan: &SquarespacePlan) 
     if let Some(excerpt) = &plan.excerpt {
         post["excerpt"] = json!({"html":text_html(excerpt),"raw":false});
     }
-    post["workflowState"] = json!(2); // Confirmed by the scheduled-save recording.
-    post["publishOn"] = json!(scheduled_millis(plan)?);
+    // A live published destination remains published with its original timestamp.
+    if post["workflowState"] != 1 {
+        post["workflowState"] = json!(2); // Confirmed by the scheduled-save recording.
+        post["publishOn"] = json!(scheduled_millis(plan)?);
+    }
     Ok(post)
 }
 pub(super) fn scheduled_millis(plan: &SquarespacePlan) -> Result<i64> {
@@ -284,6 +287,20 @@ mod tests {
         }
         assert_eq!(new[1]["value"]["audioAssetExternalUrl"], p.audio_url);
         assert_eq!(after["workflowState"], 2);
+    }
+    #[test]
+    fn published_updates_ignore_missing_invalid_and_past_schedule_and_preserve_timestamp() {
+        for publish_at in [None, Some("invalid"), Some("2020-01-01T00:00:00Z")] {
+            let mut p = plan();
+            p.publish_at = publish_at.map(str::to_owned);
+            let mut before = fixture();
+            before["workflowState"] = json!(1);
+            before["publishOn"] = json!(1577836800123i64);
+            let after = main_draft(before.clone(), "222222222222222222222222", &p).unwrap();
+            assert_eq!(after["workflowState"], 1);
+            assert_eq!(after["publishOn"], before["publishOn"]);
+            assert_eq!(after["title"], p.title);
+        }
     }
     #[test]
     fn schedule_requires_future_time_and_preserves_eastern_instant() {

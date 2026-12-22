@@ -274,6 +274,7 @@ impl Squarespace {
                 .to_string();
             // Validate the source layout before making even a draft duplicate.
             let mut probe = source.clone();
+            probe["workflowState"] = json!(4);
             probe["id"] = json!("000000000000000000000000");
             probe["body"]["layout"]["contentItemId"] = json!("000000000000000000000000");
             main_draft(probe, &source_id, &p)?;
@@ -312,6 +313,9 @@ impl Squarespace {
         }
         // Persist the returned duplicate immediately, including before image or save failures.
         db.update(&e.id, |latest| {
+            if latest.remote.contains_key("squarespace") {
+                return Ok(());
+            }
             latest.remote.insert(
                 "squarespace".into(),
                 Resource {
@@ -329,7 +333,7 @@ impl Squarespace {
             .full_draft_post(&p.collection_id, &id, &mut session)
             .await?;
         if !editable_destination(&post) {
-            return Err(Failure::permanent("The destination is no longer a draft. It will not be unscheduled or unpublished by this workflow."));
+            return Err(Failure::permanent("The destination is not a draft, future scheduled post, or published post. No content was changed."));
         }
         main_draft(post.clone(), &source, &p)?;
         if job.result.is_none() {
@@ -475,7 +479,7 @@ impl Squarespace {
         }
         if !editable_destination(&post) {
             return Err(Failure::permanent(
-                "The destination is no longer a draft. No save was attempted.",
+                "The destination is no longer editable. No save was attempted.",
             ));
         }
         let payload = main_draft(post, &source, &p)?;
@@ -506,12 +510,18 @@ impl Squarespace {
                 .get_mut("squarespace")
                 .ok_or_else(|| "Saved draft reference missing".to_string())?;
             saved.verified = true;
-            saved.published = false;
+            saved.published = checked["workflowState"] == 1;
             saved.object_name = p.slug.clone();
             Ok(())
         })?;
-        job.result.as_mut().unwrap()["stage"] = json!("Scheduled");
-        job.result.as_mut().unwrap()["publishAt"] = json!(p.publish_at);
+        let published = checked["workflowState"] == 1;
+        job.result.as_mut().unwrap()["stage"] =
+            json!(if published { "Updated" } else { "Scheduled" });
+        job.result.as_mut().unwrap()["publishAt"] = if published {
+            Value::Null
+        } else {
+            json!(p.publish_at)
+        };
         db.save_job(job)?;
         Ok(())
     }
@@ -524,7 +534,8 @@ fn authentication_rejected(value: &Value) -> bool {
     value["crumbFail"] == true || value["loginRequired"] == true || value["loginRequired"] == "true"
 }
 fn editable_destination(post: &Value) -> bool {
-    post["workflowState"] == 4
+    post["workflowState"] == 1
+        || post["workflowState"] == 4
         || (post["workflowState"] == 2
             && post["publishOn"]
                 .as_i64()
@@ -594,8 +605,11 @@ fn verify_draft_readback(expected: &Value, actual: &Value) -> Outcome<()> {
     if !same_schedule(&expected["publishOn"], &actual["publishOn"]) {
         return Err(Failure::permanent(format!("Squarespace schedule mismatch: requested publishOn={}, saved publishOn={}. Use Check saved schedule to compare both times in the episode timezone. The existing duplicate is retained.",expected["publishOn"],actual["publishOn"])));
     }
-    if crate::integrations::readback::numeric_id(&actual["workflowState"]) != Some(2) {
-        return Err(Failure::permanent(format!("Squarespace post saved; schedule state unconfirmed (expected 2, received {}). The existing post is retained.", actual["workflowState"])));
+    let expected_state = crate::integrations::readback::numeric_id(&expected["workflowState"]);
+    if !matches!(expected_state, Some(1 | 2))
+        || crate::integrations::readback::numeric_id(&actual["workflowState"]) != expected_state
+    {
+        return Err(Failure::permanent(format!("Squarespace post saved; publication state unconfirmed (expected {}, received {}). The existing post is retained.", expected["workflowState"], actual["workflowState"])));
     }
     let mut expected_layout = expected["body"]["layout"].clone();
     let mut actual_layout = actual["body"]["layout"].clone();
@@ -780,6 +794,7 @@ mod tests {
         e.remote.insert(
             "audio".into(),
             Resource {
+                object_name: derive(&e, &settings).object_name,
                 url: "https://media.example.invalid/new.mp3".into(),
                 identity: "audio-current".into(),
                 bytes: 1234567,
@@ -934,7 +949,20 @@ mod tests {
                 let body = String::from_utf8_lossy(&bytes[end..]).to_string();
                 if step.method == "PUT" {
                     saved = serde_json::from_str(&body).unwrap();
-                    assert_eq!(saved["workflowState"], 2);
+                    assert_eq!(
+                        saved["workflowState"],
+                        if step.body["workflowState"] == 1 {
+                            1
+                        } else {
+                            2
+                        }
+                    );
+                    if step.body["workflowState"] == 1 {
+                        assert_eq!(saved["publishOn"], step.body["publishOn"]);
+                        assert_eq!(saved["title"], "Updated title (Ep. 360)");
+                        assert!(saved.to_string().contains("renamed.mp3"));
+                        assert!(saved.to_string().contains("Updated sponsor"));
+                    }
                     assert_eq!(saved["coverImageUrl"], fixture(true)["coverImageUrl"]);
                 }
                 if step.method == "POST" && step.path.contains("main-image") {
@@ -1021,6 +1049,58 @@ mod tests {
             assert!(!error.message.contains("fixture-crumb"));
             server.await.unwrap();
         }
+    }
+    #[tokio::test]
+    async fn published_post_updates_in_place_without_rescheduling_or_copying() {
+        let (_dir, db, mut e, settings, mut job, mut adapter) = setup();
+        e.title = "Updated title".into();
+        e.sponsorship = "Updated sponsor".into();
+        e.publish_at = Some("2020-01-01T00:00:00Z".into());
+        let object_name = derive(&e, &settings).object_name;
+        let audio = e.remote.get_mut("audio").unwrap();
+        audio.object_name = object_name;
+        audio.url = "https://media.example.invalid/renamed.mp3".into();
+        e.remote.insert(
+            "squarespace".into(),
+            Resource {
+                id: DUPLICATE.into(),
+                identity: SOURCE.into(),
+                episode_id: e.id.clone(),
+                verified: true,
+                ..Default::default()
+            },
+        );
+        db.update(&e.id, |latest| {
+            *latest = e.clone();
+            Ok(())
+        })
+        .unwrap();
+        let mut before = fixture(false);
+        before["workflowState"] = json!(1);
+        before["publishOn"] = json!(1577836800000i64);
+        let mut with_image = fixture(true);
+        with_image["workflowState"] = before["workflowState"].clone();
+        with_image["publishOn"] = before["publishOn"].clone();
+        let mut steps = initial(200);
+        steps.drain(1..3);
+        steps[1].body = before;
+        steps[4].body = with_image.clone();
+        steps[5].body = with_image;
+        steps.push(step("GET", POST, Value::Null));
+        let (url, server) = server(steps).await;
+        adapter.api = url;
+        adapter
+            .save_main_draft(&db, &mut job, &e, &settings)
+            .await
+            .unwrap();
+        assert!(db.get(&e.id).unwrap().remote["squarespace"].published);
+        assert_eq!(job.result.as_ref().unwrap()["stage"], "Updated");
+        assert!(job.result.as_ref().unwrap()["publishAt"].is_null());
+        assert!(!server
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, path)| path.contains("copy/item")));
     }
     #[tokio::test]
     async fn duplicates_once_replaces_image_and_verifies_saved_draft() {
@@ -1134,7 +1214,7 @@ mod tests {
         server.await.unwrap();
     }
     #[test]
-    fn only_draft_or_future_scheduled_destinations_are_editable() {
+    fn drafts_future_scheduled_and_published_destinations_are_editable() {
         assert!(editable_destination(&json!({"workflowState":4})));
         assert!(editable_destination(
             &json!({"workflowState":2,"publishOn":4102444800000i64})
@@ -1142,7 +1222,7 @@ mod tests {
         assert!(!editable_destination(
             &json!({"workflowState":2,"publishOn":1})
         ));
-        assert!(!editable_destination(&json!({"workflowState":1})));
+        assert!(editable_destination(&json!({"workflowState":1})));
     }
     #[test]
     fn readback_rejects_wrong_thumbnail_or_published_state() {
