@@ -127,3 +127,5 @@ representations and differences within the same second; a whole-second or larger
 schedule change still fails. This avoids treating retained subsecond timestamp
 precision as a different publication time. Timezone offsets are never corrected
 with a fixed-hour subtraction.
+
+Backblaze audio renames retain the original file until a live read of an existing Squarespace post confirms its saved audio link exactly matches the new URL. Unreadable posts, missing or ambiguous audio blocks, and different links block deletion. Cleanup checks again immediately before deleting each original file version. Before the first Squarespace post exists (including when audio arrives before the YouTube video), renaming and cleanup proceed without waiting for Squarespace.

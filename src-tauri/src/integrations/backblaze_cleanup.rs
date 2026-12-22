@@ -90,14 +90,35 @@ pub(crate) async fn run(state: &AppState, job: &mut Job, e: &Episode) -> Outcome
         ));
     }
     let b2 = B2::connect(state, &settings.series[&e.series].bucket).await?;
-    cleanup(&b2, &state.db, job, e).await
+    cleanup(&b2, &state.db, job, e, Some(&state.squarespace)).await
 }
 
-async fn cleanup(b2: &B2, db: &Database, job: &mut Job, e: &Episode) -> Outcome<()> {
+async fn verify_squarespace_audio(
+    squarespace: Option<&crate::integrations::squarespace::Squarespace>,
+    e: &Episode,
+    settings: &Settings,
+) -> Outcome<()> {
+    if !e.remote.contains_key("squarespace") {
+        return Ok(());
+    }
+    squarespace
+        .ok_or_else(|| Failure::waiting("Squarespace must be readable before deleting old audio."))?
+        .verify_audio_link(e, settings)
+        .await
+}
+
+async fn cleanup(
+    b2: &B2,
+    db: &Database,
+    job: &mut Job,
+    e: &Episode,
+    squarespace: Option<&crate::integrations::squarespace::Squarespace>,
+) -> Outcome<()> {
     let sources = rename_sources(e);
     if sources.is_empty() {
         return Ok(());
     }
+    verify_squarespace_audio(squarespace, &db.get(&e.id)?, &db.settings()?).await?;
     let current = &e.remote["audio"];
     let replacement = call(b2, "b2_get_file_info", json!({"fileId":current.id}))
         .await?
@@ -125,6 +146,7 @@ async fn cleanup(b2: &B2, db: &Database, job: &mut Job, e: &Episode) -> Outcome<
             {
                 return Err(Failure::permanent("The original and renamed Backblaze files do not have matching verified audio checksums. This original was not deleted."));
             }
+            verify_squarespace_audio(squarespace, &db.get(&e.id)?, &db.settings()?).await?;
             if let Some(deleted) = call(
                 b2,
                 "b2_delete_file_version",
@@ -284,6 +306,25 @@ mod tests {
         (b2, handle)
     }
     #[tokio::test]
+    async fn unreadable_existing_post_retains_original_without_backblaze_requests() {
+        let (_dir, db, mut e, mut job) = setup();
+        e.remote.insert("squarespace".into(), Resource::default());
+        db.update(&e.id, |latest| {
+            *latest = e.clone();
+            Ok(())
+        })
+        .unwrap();
+        let (b2, server) = server(vec![]).await;
+        assert!(cleanup(&b2, &db, &mut job, &e, None).await.is_err());
+        assert!(db.get(&e.id).unwrap().remote["audio"]
+            .find("original")
+            .unwrap()
+            .deleted_at
+            .is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn deletes_exact_original_only_after_verifying_copy_and_does_not_repeat() {
         let (_dir, db, e, mut job) = setup();
         assert!(
@@ -296,7 +337,7 @@ mod tests {
             absent("original"),
         ])
         .await;
-        cleanup(&b2, &db, &mut job, &e).await.unwrap();
+        cleanup(&b2, &db, &mut job, &e, None).await.unwrap();
         let saved = db.get(&e.id).unwrap();
         assert!(
             !crate::sync::automatic_operations(&saved, &Settings::default())
@@ -310,14 +351,19 @@ mod tests {
             .deleted_at
             .is_some());
         assert!(rename_sources(&saved).is_empty());
-        cleanup(&b2, &db, &mut job, &saved).await.unwrap();
+        cleanup(&b2, &db, &mut job, &saved, None).await.unwrap();
         server.await.unwrap();
     }
     #[tokio::test]
     async fn failed_delete_preserves_copy_and_retry_reconciles_an_ambiguous_success() {
         let (_dir, db, e, mut job) = setup();
         let (b2, first) = server(vec![get("renamed"), get("original"), delete(503)]).await;
-        assert!(cleanup(&b2, &db, &mut job, &e).await.unwrap_err().retryable);
+        assert!(
+            cleanup(&b2, &db, &mut job, &e, None)
+                .await
+                .unwrap_err()
+                .retryable
+        );
         first.await.unwrap();
         let saved = db.get(&e.id).unwrap();
         assert_eq!(saved.remote["audio"].id, "renamed");
@@ -327,7 +373,7 @@ mod tests {
             .deleted_at
             .is_none());
         let (b2, second) = server(vec![get("renamed"), absent("original")]).await;
-        cleanup(&b2, &db, &mut job, &saved).await.unwrap();
+        cleanup(&b2, &db, &mut job, &saved, None).await.unwrap();
         assert!(rename_sources(&db.get(&e.id).unwrap()).is_empty());
         second.await.unwrap();
     }
@@ -350,7 +396,7 @@ mod tests {
                 Step("b2_get_file_info", json!({"fileId":"original"}), 200, bad),
             ])
             .await;
-            assert!(cleanup(&b2, &db, &mut job, &e).await.is_err());
+            assert!(cleanup(&b2, &db, &mut job, &e, None).await.is_err());
             assert!(db.get(&e.id).unwrap().remote["audio"]
                 .find("original")
                 .unwrap()
@@ -367,7 +413,7 @@ mod tests {
         ] {
             let (_dir, db, e, mut job) = setup();
             let (b2, server) = server(steps).await;
-            assert!(cleanup(&b2, &db, &mut job, &e).await.is_err());
+            assert!(cleanup(&b2, &db, &mut job, &e, None).await.is_err());
             assert!(db.get(&e.id).unwrap().remote["audio"]
                 .find("original")
                 .unwrap()

@@ -8,6 +8,27 @@ use crate::{
 };
 type Outcome<T> = std::result::Result<T, Failure>;
 impl Squarespace {
+    pub(crate) async fn verify_audio_link(&self, e: &Episode, settings: &Settings) -> Outcome<()> {
+        let Some(post) = e.remote.get("squarespace") else {
+            return Ok(());
+        };
+        let _guard = self.operation.lock().await;
+        let mut session = self.saved().map_err(Failure::authentication)?;
+        let actual = self
+            .full_draft_post(
+                &settings.series[&e.series].collection_id,
+                &post.id,
+                &mut session,
+            )
+            .await?;
+        let url = e
+            .remote
+            .get("audio")
+            .map(|r| r.url.as_str())
+            .unwrap_or_default();
+        verify_audio_url(&actual["body"]["layout"], url)
+    }
+
     pub async fn check_saved_post(
         &self,
         e: &Episode,
@@ -526,6 +547,34 @@ impl Squarespace {
         Ok(())
     }
 }
+// Read the saved audio block itself; a successful PUT is not verification.
+fn verify_audio_url(layout: &Value, expected: &str) -> Outcome<()> {
+    fn links<'a>(value: &'a Value, found: &mut Vec<Option<&'a str>>) {
+        match value {
+            Value::Object(fields) => {
+                if value["definitionName"] == "website.components.audio" {
+                    found.push(value["value"]["audioAssetExternalUrl"].as_str());
+                }
+                for child in fields.values() {
+                    links(child, found);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    links(child, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    links(layout, &mut found);
+    if expected.is_empty() || found != vec![Some(expected)] {
+        return Err(Failure::waiting("Squarespace has not confirmed the new audio URL. The original Backblaze audio is retained."));
+    }
+    Ok(())
+}
+
 // Match the successful browser recording, including its complete list projection.
 fn source_list_path(collection: &str) -> String {
     format!("/api/content/blogs/{collection}/posts?limit=20&fields=addedOn,publishOn,body,author,title,urlId,fullUrl,likeCount,collectionId,id,coverImageUrl,recordType,contentType,commentCount,workflowState,recordTypeLabel,updatedOn")
@@ -667,6 +716,43 @@ mod tests {
         ] {
             assert!(!same_schedule(&wanted, &actual));
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_reads_live_saved_audio_link() {
+        let (_dir, _db, mut e, settings, _job, mut adapter) = setup();
+        e.remote.insert(
+            "squarespace".into(),
+            Resource {
+                id: DUPLICATE.into(),
+                ..Default::default()
+            },
+        );
+        let mut post = fixture(false);
+        post["body"]["layout"] = json!({"rows":[{"definitionName":"website.components.audio","value":{"audioAssetExternalUrl":e.remote["audio"].url}}]});
+        let (url, server) = server(vec![
+            step("GET", POST, post.clone()),
+            step("GET", POST, post),
+        ])
+        .await;
+        adapter.api = url;
+        adapter.verify_audio_link(&e, &settings).await.unwrap();
+        e.remote
+            .get_mut("audio")
+            .unwrap()
+            .url
+            .push_str("?renamed-again");
+        assert!(adapter.verify_audio_link(&e, &settings).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cleanup_requires_exactly_one_saved_audio_link_matching_replacement() {
+        let block = json!({"definitionName":"website.components.audio","value":{"audioAssetExternalUrl":"https://new/audio.mp3"}});
+        assert!(verify_audio_url(&json!([block.clone()]), "https://new/audio.mp3").is_ok());
+        assert!(verify_audio_url(&block, "https://old/audio.mp3").is_err());
+        assert!(verify_audio_url(&Value::Null, "https://new/audio.mp3").is_err());
+        assert!(verify_audio_url(&json!([block.clone(), block]), "https://new/audio.mp3").is_err());
     }
 
     #[tokio::test]
@@ -1113,6 +1199,7 @@ mod tests {
         let saved = db.get(&e.id).unwrap();
         assert_eq!(saved.remote["squarespace"].id, DUPLICATE);
         assert!(saved.remote["squarespace"].verified);
+
         assert!(!saved.remote["squarespace"].published);
         assert_eq!(job.result.as_ref().unwrap()["stage"], "Scheduled");
         let requests = server.await.unwrap();

@@ -216,7 +216,7 @@ async fn run(state: Arc<AppState>, mut job: Job) {
                 "Scheduled state, publication time, and content verified on Squarespace.".into()
             }
         } else if job.operation == "audioCleanup" && job.state == "Completed" {
-            "Original Backblaze file versions were deleted after verifying the renamed audio copy."
+            "Original Backblaze file versions were deleted after verifying the renamed audio copy and, when a Squarespace post exists, its new audio URL."
                 .into()
         } else {
             job.message.clone()
