@@ -101,7 +101,8 @@ pub async fn connect(state: &AppState, account: &str) -> Result<String> {
     if let Ok(secret) = auth::get("google-client-secret") {
         form.push(("client_secret", secret));
     }
-    let r = super::response(
+    let r = token_response(
+        account,
         state
             .http
             .post("https://oauth2.googleapis.com/token")
@@ -132,6 +133,37 @@ pub async fn connect(state: &AppState, account: &str) -> Result<String> {
     )?;
     Ok("Google account connected".into())
 }
+// Keep provider descriptions and credentials out of persisted job diagnostics.
+async fn token_response(
+    account: &str,
+    response: std::result::Result<reqwest::Response, reqwest::Error>,
+) -> Outcome<reqwest::Response> {
+    let response = response.map_err(|_| {
+        Failure::transient("Google authorization request failed. Check connectivity and retry.")
+    })?;
+    let status = response.status().as_u16();
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    if status == 429 || status >= 500 {
+        return Err(Failure::transient(format!(
+            "Google authorization temporarily unavailable (HTTP {status})."
+        )));
+    }
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let destination = if account == "youtube" {
+        "YouTube"
+    } else {
+        "Google Drive"
+    };
+    let message = match body["error"].as_str() {
+        Some("invalid_grant") => format!("{destination} authorization expired or was revoked (invalid_grant). Reconnect {destination} in Settings, then retry the failed operation. Google OAuth apps in Testing may require reconnection every seven days."),
+        Some("invalid_client" | "unauthorized_client" | "deleted_client") => format!("Google rejected the OAuth client for {destination}. Check the Desktop OAuth client ID and client secret in Settings, then reconnect {destination} and retry."),
+        Some("access_denied" | "admin_policy_enforced") => format!("Google denied authorization for {destination}. Review account or administrator permissions, then reconnect {destination} in Settings and retry."),
+        _ => format!("Google authorization failed for {destination} (HTTP {status}). Check the Desktop OAuth client configuration in Settings, reconnect {destination}, then retry."),
+    };
+    Err(Failure::authentication(message))
+}
 pub async fn token(state: &AppState, account: &str) -> Outcome<String> {
     let _guard = state.google_lock.lock().await;
     let raw = auth::get(&format!("google-{account}"))?;
@@ -149,7 +181,8 @@ pub async fn token(state: &AppState, account: &str) -> Outcome<String> {
     if let Ok(secret) = auth::get("google-client-secret") {
         form.push(("client_secret", secret));
     }
-    let r = super::response(
+    let r = token_response(
+        account,
         state
             .http
             .post("https://oauth2.googleapis.com/token")
@@ -774,6 +807,45 @@ mod channel_tests {
         }
     }
 
+    #[tokio::test]
+    async fn token_errors_identify_recovery_without_leaking_provider_details() {
+        use crate::integrations::torah_anytime::tests::{http_fixture, Reply};
+        for (status, code, expected, retryable) in [
+            (400, "invalid_grant", "Reconnect", false),
+            (401, "invalid_client", "client secret", false),
+            (
+                400,
+                "unknown-private-code",
+                "OAuth client configuration",
+                false,
+            ),
+            (503, "invalid_grant", "temporarily unavailable", true),
+        ] {
+            for account in ["youtube", "drive"] {
+                let (api, server) = http_fixture(vec![Reply {
+                    method: "POST",
+                    path: "/token".into(),
+                    status,
+                    body: json!({"error": code, "error_description": "private-provider-detail"})
+                        .to_string(),
+                    bearer: None,
+                    expected: None,
+                }])
+                .await;
+                let response = reqwest::Client::new()
+                    .post(format!("{api}/token"))
+                    .send()
+                    .await;
+                let error = token_response(account, response).await.unwrap_err();
+                assert!(error.message.contains(expected));
+                assert!(!error.message.contains("private-provider-detail"));
+                assert!(!error.message.contains("unknown-private-code"));
+                assert_eq!(error.retryable, retryable);
+                assert_eq!(error.authentication, !retryable);
+                server.await.unwrap();
+            }
+        }
+    }
     #[test]
     fn rejects_wrong_missing_or_ambiguous_channel() {
         assert!(require_channel("UCwanted", "UCother").is_err());
