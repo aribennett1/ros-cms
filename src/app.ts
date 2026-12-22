@@ -111,7 +111,6 @@ let credentialStorage = { encryptedFile: false, locked: true };
 let vaultBusy = false;
 let vaultPromptOpen = false;
 let vaultError = "";
-let squarespaceDraftBusy = false;
 let squarespaceBusy = false;
 let squarespaceBrowser = false;
 let squarespaceMessage = "";
@@ -346,7 +345,7 @@ Podcast title: ${esc(p.title)}
 File size: ${esc(p.fileSize || "Waiting for upload")}
 URL slug: ${esc(p.slug)}
 Thumbnail: ${esc(p.thumbnailName)}
-Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}${`<button class="primary" data-action="save-squarespace-draft" ${p.blockers.length || squarespaceDraftBusy || ["Uploading", "Synchronizing", "Changes pending", "Waiting", "Review required"].includes(e.operations.squarespace?.status || "") ? "disabled" : ""}>Schedule on Squarespace</button><p>This duplicates an existing post or updates this episode’s saved duplicate. It replaces the duplicate’s thumbnail and schedules publication at the selected date and time.</p>`}${e.remote.squarespace ? '<button data-action="inspect-squarespace-schedule">Check saved schedule</button><p id="squarespace-schedule-readback" aria-live="polite"></p>' : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
+Save: Scheduled${p.publishAt ? " — publication " + esc(p.publishAt) : ""}</div>${p.podcastSummary !== null ? `<h3>Squarespace podcast summary / episode notes</h3><div class="preview">${esc(p.podcastSummary)}</div><h3>Squarespace excerpt</h3><div class="preview">${esc(p.excerpt)}</div><p>Replace only the Content sponsorship section with: ${esc(p.contentSponsorship)}. Preserve the footer below it.</p>` : "<p>Keep the duplicated podcast summary, notes, subtitle, and excerpt. No podcast episode number is added.</p>"}<ul>${p.preserve.map((v) => `<li>${esc(v)}</li>`).join("")}</ul>${p.blockers.length ? `<p>${p.blockers.map(esc).join("<br>")}</p>` : ""}<p>Once ready, this automatically duplicates an existing post or updates this episode’s saved duplicate, replaces its thumbnail, and schedules publication at the selected date and time.</p>${e.remote.squarespace ? '<button data-action="inspect-squarespace-schedule">Check saved schedule</button><p id="squarespace-schedule-readback" aria-live="polite"></p>' : ""}<button data-action="inspect-squarespace" data-id="${esc(e.series)}">Inspect current Squarespace template</button><p>Inspection only reads an existing post and saves its layout locally for mapping. It does not duplicate, save, or publish remotely.</p>`;
 }
 function operations(e) {
   const keys = [
@@ -687,13 +686,7 @@ root.addEventListener("click", async (event) => {
     await pendingSettingsSaves;
     if (
       settingsSaveError &&
-      [
-        "submit-torah",
-        "save-squarespace-draft",
-        "connect",
-        "test",
-        "create",
-      ].includes(action || "")
+      ["submit-torah", "connect", "test", "create"].includes(action || "")
     )
       throw new Error("Resolve the Settings save error before continuing.");
     if (action === "open-vault-prompt") {
@@ -704,30 +697,6 @@ root.addEventListener("click", async (event) => {
       if (!vaultBusy) {
         vaultPromptOpen = false;
         vaultError = "";
-        render();
-      }
-    } else if (action === "save-squarespace-draft") {
-      if (squarespaceDraftBusy) return;
-      squarespaceDraftBusy = true;
-      button.setAttribute("disabled", "");
-      try {
-        const episodeId = state.active;
-        await pendingSaves;
-        if (!state.saved)
-          throw new Error(
-            "Resolve the local save error before preparing a draft.",
-          );
-        await ensureSquarespaceConnection();
-        const episode = await invoke<EpisodeView>("save_squarespace_draft", {
-          id: episodeId,
-        });
-        state.episodes[state.episodes.findIndex((e) => e.id === episode.id)] =
-          episode;
-        notify(
-          "Main-show scheduling queued. The saved state and publication time will be verified.",
-        );
-      } finally {
-        squarespaceDraftBusy = false;
         render();
       }
     } else if (action === "inspect-squarespace") {
