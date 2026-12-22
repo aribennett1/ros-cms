@@ -940,7 +940,8 @@ mod tests {
             Some("22")
         );
         assert!(saved.submitted.is_some());
-        assert!(crate::sync::automatic_operations(&saved, &s).contains(&"driveVideoCleanup"));
+        assert!(!crate::sync::automatic_operations(&saved, &s).contains(&"driveVideoCleanup"));
+        assert!(saved.remote["driveVideo"].deleted_at.is_none());
         assert!(torah_preview(&saved, &s)
             .changed_fields
             .contains(&"title".into()));

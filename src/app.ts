@@ -22,7 +22,6 @@ const OP_NAMES: Record<string, string> = {
   torahIngest: "Torah Anytime ingestion",
   torahSubmit: "Torah Anytime submission",
   driveVideoSharing: "Drive video sharing",
-  driveVideoCleanup: "Drive video permanent deletion",
 };
 const REVIEW_RESUME: Record<
   string,
@@ -355,6 +354,7 @@ function operations(e) {
     ...Object.keys(e.operations).filter((k) => !OP_NAMES[k]),
   ];
   return keys
+    .filter((key) => key !== "driveVideoCleanup")
     .map((key) => {
       const op = e.operations[key] || { status: "Not started" };
       const review = REVIEW_RESUME[key];

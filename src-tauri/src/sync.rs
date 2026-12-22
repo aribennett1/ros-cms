@@ -11,7 +11,6 @@ use tauri::Emitter;
 fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
-        "driveVideoCleanup" => submitted_drive_video(e).map(|r| r.id.clone()),
         "driveVideoSharing" | "torahIngest" => e.remote.get("driveVideo").map(|r| r.id.clone()),
         "torahSubmit" => torah_workflow::submission_fingerprint(e),
         "squarespace" => Some(crate::integrations::squarespace_plan::draft_fingerprint(
@@ -47,9 +46,6 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
 }
 pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static str> {
     let mut ops = vec![];
-    if submitted_drive_video(e).is_some_and(|resource| resource.deleted_at.is_none()) {
-        ops.push("driveVideoCleanup");
-    }
     let enabled = &s.series[&e.series].enabled;
     if enabled.iter().any(|p| p == "backblaze") && !backblaze::rename_sources(e).is_empty() {
         ops.push("audioCleanup");
@@ -206,8 +202,6 @@ async fn run(state: Arc<AppState>, mut job: Job) {
         } else if job.operation == "audioCleanup" && job.state == "Completed" {
             "Original Backblaze file versions were deleted after verifying the renamed audio copy."
                 .into()
-        } else if job.operation == "driveVideoCleanup" && job.state == "Completed" {
-            "The submitted Drive video was permanently deleted without moving it to Trash.".into()
         } else {
             job.message.clone()
         };
@@ -280,7 +274,6 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
             })?;
         }
         "audioCleanup" => backblaze::cleanup_renames(&state, job, &e).await?,
-        "driveVideoCleanup" => google::cleanup_after_torah(&state, job, &e).await?,
         "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
         "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
         "torahSubmit" => torah_workflow::submit(&state.torah, &state.db, job, &e).await?,
@@ -319,6 +312,14 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
 #[cfg(test)]
 mod publishing_tests {
     use super::*;
+    #[test]
+    fn legacy_drive_cleanup_jobs_have_no_executable_fingerprint() {
+        let e = Episode::new("qa", None, "UTC").unwrap();
+        assert_eq!(
+            current_fingerprint(&e, &Settings::default(), "driveVideoCleanup"),
+            None
+        );
+    }
     #[test]
     fn squarespace_queues_when_ready_for_each_series_but_torah_requires_submit() {
         let s = Settings::default();

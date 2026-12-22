@@ -117,6 +117,7 @@ pub struct Resource {
     pub deleted_at: Option<String>,
 }
 impl Resource {
+    #[cfg(test)]
     pub fn find(&self, id: &str) -> Option<&Self> {
         if self.id == id {
             Some(self)
@@ -133,21 +134,6 @@ impl Resource {
                 .find_map(|resource| resource.find_mut(id))
         }
     }
-}
-// The submitted snapshot, not the latest selected video, identifies the authorized cleanup target.
-pub fn submitted_drive_video(e: &Episode) -> Option<&Resource> {
-    let submission = e.torah_submission.as_ref()?;
-    if submission.stage != "Submitted"
-        || submission.submitted_at.is_none()
-        || submission.lecture_id.is_none()
-        || e.submitted.is_none()
-    {
-        return None;
-    }
-    e.remote
-        .get("driveVideo")?
-        .find(&submission.snapshot.drive_video_id)
-        .filter(|resource| resource.episode_id == e.id && !resource.id.is_empty())
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
