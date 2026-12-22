@@ -742,6 +742,70 @@ pub async fn thumbnail(state: &AppState, e: &Episode) -> Outcome<()> {
     Ok(())
 }
 
+async fn drive_file_present(http: &reqwest::Client, access: &str, url: &str) -> Outcome<bool> {
+    let response = http
+        .get(url)
+        .bearer_auth(access)
+        .send()
+        .await
+        .map_err(|_| {
+            Failure::transient("Cannot check the staged Drive file. Check connectivity and retry.")
+        })?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    let value: Value = super::response(Ok(response))
+        .await?
+        .json()
+        .await
+        .map_err(|_| Failure::transient("Drive file status was unreadable."))?;
+    Ok(value["trashed"] != true)
+}
+
+fn mark_drive_missing(
+    db: &crate::storage::Database,
+    e: &Episode,
+    key: &str,
+    id: &str,
+) -> Outcome<()> {
+    db.update(&e.id, |latest| {
+        if let Some(remote) = latest.remote.get_mut(key).filter(|r| r.id == id) {
+            remote.deleted_at = Some(Utc::now().to_rfc3339());
+            remote.verified = false;
+            remote.shared = false;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub async fn ensure_torah_drive_files(state: &AppState, e: &Episode) -> Outcome<()> {
+    let access = token(state, "drive").await?;
+    let mut missing = false;
+    for key in ["driveVideo", "driveThumbnail"] {
+        let Some(remote) = e.remote.get(key) else {
+            missing = true;
+            continue;
+        };
+        if remote.deleted_at.is_some() || remote.id.is_empty() {
+            missing = true;
+            continue;
+        }
+        let url = format!(
+            "https://www.googleapis.com/drive/v3/files/{}?fields=id,trashed",
+            urlencoding::encode(&remote.id)
+        );
+        if !drive_file_present(&state.http, &access, &url).await? {
+            mark_drive_missing(&state.db, e, key, &remote.id)?;
+            missing = true;
+        }
+    }
+    if missing {
+        return Err(Failure::waiting("Restoring missing Drive video or thumbnail from the selected local files before Torah Anytime ingestion."));
+    }
+    Ok(())
+}
+
 pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
     let resource = e
         .remote
@@ -752,6 +816,17 @@ pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
         urlencoding::encode(&resource.id)
     );
     let get = format!("{base}?fields=permissions(type,role)");
+    let access = token(state, "drive").await?;
+    let metadata_url = format!(
+        "https://www.googleapis.com/drive/v3/files/{}?fields=id,trashed",
+        urlencoding::encode(&resource.id)
+    );
+    if !drive_file_present(&state.http, &access, &metadata_url).await? {
+        mark_drive_missing(&state.db, e, "driveVideo", &resource.id)?;
+        return Err(Failure::waiting(
+            "The Drive video is missing. Restoring it from the selected local video.",
+        ));
+    }
     let data = json_request(state, "drive", reqwest::Method::GET, &get, None).await?;
     let shared = |data: &Value| {
         data["permissions"].as_array().is_some_and(|ps| {
@@ -787,6 +862,42 @@ pub async fn share_for_torah(state: &AppState, e: &Episode) -> Outcome<()> {
 #[cfg(test)]
 mod channel_tests {
     use super::*;
+    #[tokio::test]
+    async fn drive_checks_restore_only_missing_or_trashed_files() {
+        use crate::integrations::torah_anytime::tests::{http_fixture, Reply};
+        for (status, body, present) in [
+            (200, json!({"id":"file","trashed":false}), Some(true)),
+            (200, json!({"id":"file","trashed":true}), Some(false)),
+            (404, json!({}), Some(false)),
+            (403, json!({}), None),
+            (503, json!({}), None),
+        ] {
+            let (api, server) = http_fixture(vec![Reply {
+                method: "GET",
+                path: "/file".into(),
+                status,
+                body: body.to_string(),
+                bearer: Some("fixture-token"),
+                expected: None,
+            }])
+            .await;
+            let result = drive_file_present(
+                &reqwest::Client::new(),
+                "fixture-token",
+                &format!("{api}/file"),
+            )
+            .await;
+            if let Some(present) = present {
+                assert_eq!(result.unwrap(), present);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "permissions and transient errors must not trigger duplicate uploads"
+                );
+            }
+            server.await.unwrap();
+        }
+    }
     #[test]
     fn public_videos_ignore_past_and_future_schedules() {
         let public = json!({"status":{"privacyStatus":"public"}});

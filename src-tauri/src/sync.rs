@@ -8,6 +8,36 @@ use chrono::Utc;
 use serde_json::json;
 use std::sync::Arc;
 use tauri::Emitter;
+fn drive_upload_fingerprint(e: &Episode, operation: &str) -> Option<String> {
+    let kind = if operation == "driveVideo" {
+        "video"
+    } else {
+        "thumbnail"
+    };
+    let media = e.media.get(kind)?;
+    match e.remote.get(operation) {
+        Some(remote) if remote.deleted_at.is_some() || remote.id.is_empty() => Some(fingerprint(
+            &(&media.identity, &remote.id, &remote.deleted_at),
+        )),
+        Some(remote) if remote.identity == media.identity && !remote.object_name.is_empty() => {
+            Some(remote.object_name.clone())
+        }
+        None if e
+            .operations
+            .get(operation)
+            .is_some_and(|op| op.last_success.is_some()) =>
+        {
+            Some(fingerprint(&(
+                &media.identity,
+                "missing Drive file",
+                e.operations
+                    .get(operation)
+                    .and_then(|op| op.last_success.as_ref()),
+            )))
+        }
+        _ => Some(media.identity.clone()),
+    }
+}
 fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
@@ -23,8 +53,8 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
             .remote
             .get("audio")
             .map(|r| fingerprint(&(r.identity.as_str(), d.object_name))),
-        "youtube" | "driveVideo" => e.media.get("video").map(|m| m.identity.clone()),
-        "driveThumbnail" => e.media.get("thumbnail").map(|m| m.identity.clone()),
+        "youtube" => e.media.get("video").map(|m| m.identity.clone()),
+        "driveVideo" | "driveThumbnail" => drive_upload_fingerprint(e, operation),
         "youtubeThumbnail" => e.remote.get("youtube").and_then(|r| {
             e.media
                 .get("thumbnail")
@@ -48,6 +78,8 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
 pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static str> {
     let mut ops = vec![];
     let enabled = &s.series[&e.series].enabled;
+    let restore_drive = enabled.iter().any(|p| p == "torah")
+        && (e.submitted.is_none() || !torah_changed_fields(e, s).is_empty());
     if enabled.iter().any(|p| p == "backblaze") && !backblaze::rename_sources(e).is_empty() {
         ops.push("audioCleanup");
     }
@@ -59,7 +91,12 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
     ] {
         if enabled.iter().any(|p| p == platform) {
             if let Some(media) = e.media.get(kind) {
-                if e.remote.get(op).map(|r| r.identity.as_str()) != Some(media.identity.as_str()) {
+                if e.remote.get(op).is_none_or(|r| {
+                    r.identity != media.identity
+                        || (matches!(op, "driveVideo" | "driveThumbnail")
+                            && restore_drive
+                            && (r.deleted_at.is_some() || r.id.is_empty()))
+                }) {
                     ops.push(op);
                 }
             }
@@ -282,6 +319,9 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
             let result = google::upload(state.clone(), job, &e).await?;
             state.db.update(&e.id, |e| {
                 let mut result = result;
+                if matches!(job.operation.as_str(), "driveVideo" | "driveThumbnail") {
+                    result.object_name = job.fingerprint.clone();
+                }
                 if let Some(old) = e.remote.get(&job.operation) {
                     result.previous.push(old.clone());
                 }
@@ -291,7 +331,10 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
         }
         "audioCleanup" => backblaze::cleanup_renames(&state, job, &e).await?,
         "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
-        "torahIngest" => torah_workflow::ingest(&state.torah, &state.db, job, &e).await?,
+        "torahIngest" => {
+            google::ensure_torah_drive_files(&state, &e).await?;
+            torah_workflow::ingest(&state.torah, &state.db, job, &e).await?;
+        }
         "torahSubmit" => torah_workflow::submit(&state.torah, &state.db, job, &e).await?,
         "youtubeMetadata" => {
             let confirmed = google::metadata(&state, &e, job).await?;
@@ -328,6 +371,114 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
 #[cfg(test)]
 mod publishing_tests {
     use super::*;
+    #[test]
+    fn description_edit_restores_missing_drive_files_with_fresh_upload_checkpoints() {
+        let mut settings = Settings::default();
+        settings.series.get_mut("qa").unwrap().torah_config =
+            r#"{"speaker":256,"category":102}"#.into();
+        for key in ["driveVideo", "driveThumbnail"] {
+            for missing_record in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::storage::Database::open(&dir.path().join("db")).unwrap();
+                let mut e = Episode::new("qa", None, "America/New_York").unwrap();
+                e.title = "Scheduled episode".into();
+                e.date = "2099-12-23".into();
+                e.time = "09:00".into();
+                e.publish_at = publication(&e.date, &e.time, &e.timezone).unwrap();
+                for (kind, op) in [("video", "driveVideo"), ("thumbnail", "driveThumbnail")] {
+                    e.media.insert(
+                        kind.into(),
+                        Media {
+                            identity: kind.into(),
+                            ..Default::default()
+                        },
+                    );
+                    e.remote.insert(
+                        op.into(),
+                        Resource {
+                            id: op.into(),
+                            identity: kind.into(),
+                            verified: true,
+                            shared: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                e.remote.insert(
+                    "torahUpload".into(),
+                    Resource {
+                        id: "used-upload".into(),
+                        identity: "driveVideo".into(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                );
+                let snapshot = torah_snapshot(&e, &settings).unwrap();
+                e.submitted = Some(json!({"snapshot":snapshot,"lectureId":"22"}));
+                e.torah_submission = Some(TorahSubmission {
+                    snapshot,
+                    stage: "Submitted".into(),
+                    lecture_id: Some("22".into()),
+                    requested_at: "2026-01-01T00:00:00Z".into(),
+                    submitted_at: Some("2026-01-01T00:00:00Z".into()),
+                });
+                let original_fp = current_fingerprint(&e, &settings, key).unwrap();
+                db.insert(&e).unwrap();
+                db.queue(&e, key, original_fp.clone()).unwrap();
+                let mut old_job = db.claim().unwrap().unwrap();
+                old_job.state = "Completed".into();
+                old_job.session = Some("old-session-must-not-be-reused".into());
+                old_job.result = Some(json!({"id":"deleted-file"}));
+                db.save_job(&old_job).unwrap();
+                e.operations.insert(
+                    key.into(),
+                    Operation {
+                        fingerprint: original_fp.clone(),
+                        last_success: Some("2026-01-01T00:00:00Z".into()),
+                        ..Default::default()
+                    },
+                );
+                if missing_record {
+                    e.remote.remove(key);
+                } else {
+                    e.remote.get_mut(key).unwrap().deleted_at = Some("2026-12-22T05:44:35Z".into());
+                }
+                e.description_override = Some("Edited description".into());
+                let ops = automatic_operations(&e, &settings);
+                assert!(ops.contains(&key));
+                assert!(!ops.contains(&"torahSubmit"));
+                assert!(!torah_preview(&e, &settings).ready);
+                let restored_fp = current_fingerprint(&e, &settings, key).unwrap();
+                assert_ne!(restored_fp, original_fp);
+                db.queue(&e, key, restored_fp.clone()).unwrap();
+                let job = db
+                    .claim()
+                    .unwrap()
+                    .expect("a new upload is queued even with the same local file");
+                assert!(job.session.is_none());
+                assert!(job.result.is_none());
+                let kind = if key == "driveVideo" {
+                    "video"
+                } else {
+                    "thumbnail"
+                };
+                e.remote.insert(
+                    key.into(),
+                    Resource {
+                        id: "restored-file".into(),
+                        identity: kind.into(),
+                        verified: true,
+                        shared: true,
+                        object_name: restored_fp.clone(),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(current_fingerprint(&e, &settings, key), Some(restored_fp));
+                assert!(!automatic_operations(&e, &settings).contains(&key));
+                assert!(automatic_operations(&e, &settings).contains(&"torahIngest"));
+            }
+        }
+    }
     #[test]
     fn legacy_drive_cleanup_jobs_have_no_executable_fingerprint() {
         let e = Episode::new("qa", None, "UTC").unwrap();

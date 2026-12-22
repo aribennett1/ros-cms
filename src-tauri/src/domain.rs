@@ -610,7 +610,7 @@ pub fn torah_snapshot(e: &Episode, s: &Settings) -> Result<TorahSnapshot> {
     let thumb = e
         .remote
         .get("driveThumbnail")
-        .filter(|r| r.verified && r.identity == thumbnail.identity)
+        .filter(|r| r.verified && r.deleted_at.is_none() && r.identity == thumbnail.identity)
         .ok_or("Wait for the Drive thumbnail upload.")?;
     if thumb.id.is_empty() {
         return Err("The Drive thumbnail has no remote identifier.".into());
