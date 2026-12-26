@@ -4,6 +4,7 @@ mod diagnostics;
 mod domain;
 mod integrations;
 mod jobs;
+mod local_media;
 mod review_resume;
 mod storage;
 mod sync;
@@ -136,6 +137,9 @@ async fn remove_episode_local(state: State<'_, Arc<AppState>>, id: String) -> Re
     integrations::google::cleanup_for_removal(&state, &episode)
         .await
         .map_err(|error| error.message)?;
+    tokio::task::spawn_blocking(move || local_media::trash_episode_media(&episode))
+        .await
+        .map_err(|_| "Local file cleanup was interrupted. Retry removal.".to_string())??;
     state.db.remove_local(&id)?;
     let _ = state.handle.emit("episode-changed", &id);
     Ok(())

@@ -41,3 +41,4 @@ urlencoding = "2"
 futures-util = "0.3"
 open = "5"
 ts-rs = { version = "11", features = ["serde-json-impl"] }
+trash = "=5.2.5"
