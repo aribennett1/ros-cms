@@ -279,15 +279,27 @@ async fn select_media(
             "Choose an MP3 for audio, JPG/PNG for thumbnails, or MP4/MOV/M4V/MKV for video".into(),
         );
     }
-    let metadata = tokio::fs::metadata(&path)
+    let mut metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|_| "Cannot read selected file")?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err("Select a non-empty media file".into());
     }
-    if kind == "thumbnail" && metadata.len() > 2 * 1024 * 1024 {
-        return Err("YouTube thumbnails must be no larger than 2 MB".into());
-    }
+    let path = if kind == "thumbnail" && metadata.len() > 2 * 1024 * 1024 {
+        let directory = state
+            .handle
+            .path()
+            .app_data_dir()
+            .map_err(|_| "Cannot locate thumbnail storage")?
+            .join("thumbnails");
+        let converted = local_media::convert_thumbnail(&path, &directory).await?;
+        metadata = tokio::fs::metadata(&converted)
+            .await
+            .map_err(|_| "Cannot read converted thumbnail")?;
+        converted
+    } else {
+        path
+    };
     let modified = metadata
         .modified()
         .ok()

@@ -1,6 +1,55 @@
 use crate::domain::{Episode, Result};
 use std::{collections::HashSet, io::ErrorKind, path::Path};
 
+pub async fn convert_thumbnail(source: &Path, directory: &Path) -> Result<std::path::PathBuf> {
+    tokio::fs::create_dir_all(directory)
+        .await
+        .map_err(|_| "Cannot create thumbnail storage")?;
+    let staging =
+        tempfile::tempdir_in(directory).map_err(|_| "Cannot create converted thumbnail file")?;
+    let output = staging
+        .path()
+        .join(source.file_name().unwrap_or_default())
+        .with_extension("jpg");
+    // Finder-launched macOS apps may not inherit Homebrew's PATH.
+    let mut command = tokio::process::Command::new("ffmpeg");
+    for binary in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if Path::new(binary).is_file() {
+            command = tokio::process::Command::new(binary);
+            break;
+        }
+    }
+    let status = command
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(source)
+        .args(["-q:v", "2"])
+        .arg(&output)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(|_| {
+            "Cannot run ffmpeg to convert the thumbnail. Install ffmpeg and select the image again."
+        })?;
+    if !status.success() {
+        return Err(
+            "ffmpeg could not convert this thumbnail to JPEG. Select another image.".into(),
+        );
+    }
+    let metadata = tokio::fs::metadata(&output)
+        .await
+        .map_err(|_| "ffmpeg did not create a JPEG thumbnail")?;
+    if metadata.len() == 0 || metadata.len() > 2 * 1024 * 1024 {
+        return Err(
+            "The converted JPEG still exceeds 2 MB or is empty. Select a smaller image.".into(),
+        );
+    }
+    let _ = staging.keep();
+    Ok(output)
+}
+
 pub fn trash_episode_media(episode: &Episode) -> Result<()> {
     let context = trash::TrashContext::new();
     #[cfg(target_os = "macos")]
@@ -51,6 +100,36 @@ fn trash_media_with(
 mod tests {
     use super::*;
     use crate::domain::Media;
+
+    #[tokio::test]
+    async fn oversized_thumbnail_becomes_a_separate_jpeg() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("thumbnail with spaces.ppm");
+        let mut image = b"P6\n1024 1024\n255\n".to_vec();
+        image.resize(image.len() + 1024 * 1024 * 3, 128);
+        std::fs::write(&source, &image).unwrap();
+        let sibling = source.with_extension("jpg");
+        std::fs::write(&sibling, b"existing JPEG").unwrap();
+        let directory = temp.path().join("converted");
+        let converted = convert_thumbnail(&source, &directory).await.unwrap();
+        let jpeg = std::fs::read(&converted).unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
+        assert!(jpeg.len() < 2 * 1024 * 1024);
+        assert_eq!(std::fs::read(&source).unwrap(), image);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"existing JPEG");
+        assert!(converted.starts_with(directory));
+    }
+
+    #[tokio::test]
+    async fn failed_thumbnail_conversion_removes_partial_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("invalid.png");
+        std::fs::write(&source, b"invalid image").unwrap();
+        let directory = temp.path().join("converted");
+        assert!(convert_thumbnail(&source, &directory).await.is_err());
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
+        assert!(source.exists());
+    }
 
     #[test]
     fn removal_can_retry_after_a_partial_failure() {
