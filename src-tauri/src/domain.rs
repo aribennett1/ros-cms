@@ -183,6 +183,36 @@ pub struct Episode {
     #[serde(default)]
     pub torah_submission: Option<TorahSubmission>,
 }
+// Hebrew New Year, including the molad postponement rules. Dates use Rata Die.
+fn hebrew_year(date: chrono::NaiveDate) -> i32 {
+    fn elapsed(year: i32) -> i32 {
+        let months = (235 * year - 234) / 19;
+        let parts = 12084 + 13753 * months;
+        let day = 29 * months + parts / 25920;
+        day + i32::from((3 * (day + 1)) % 7 < 3)
+    }
+    fn new_year(year: i32) -> i32 {
+        let day = elapsed(year);
+        let correction = if elapsed(year + 1) - day == 356 {
+            2
+        } else if day - elapsed(year - 1) == 382 {
+            1
+        } else {
+            0
+        };
+        -1373427 + day + correction
+    }
+    use chrono::Datelike;
+    let mut year = date.year() + 3760;
+    while date.num_days_from_ce() >= new_year(year + 1) {
+        year += 1;
+    }
+    while date.num_days_from_ce() < new_year(year) {
+        year -= 1;
+    }
+    year
+}
+
 impl Episode {
     pub fn new(series: &str, number: Option<u32>, timezone: &str) -> Result<Self> {
         if !["main", "parsha", "qa"].contains(&series) {
@@ -195,7 +225,19 @@ impl Episode {
             title: String::new(),
             number,
             parsha: String::new(),
-            year: chrono::Datelike::year(&Utc::now()),
+            year: if series == "parsha" {
+                hebrew_year(
+                    Utc::now()
+                        .with_timezone(
+                            &timezone
+                                .parse::<chrono_tz::Tz>()
+                                .map_err(|_| "Unknown timezone")?,
+                        )
+                        .date_naive(),
+                )
+            } else {
+                chrono::Datelike::year(&Utc::now())
+            },
             date: String::new(),
             time: "09:00".into(),
             timezone: timezone.into(),
@@ -461,7 +503,7 @@ impl Default for TorahConfig {
         Self {
             speaker: 256,
             series: None,
-            category: 0,
+            category: 102,
             subcategory: None,
             language: 1,
             projects: vec![1],
@@ -511,6 +553,9 @@ pub struct TorahPreview {
 
 pub fn default_torah_config(series: &str) -> TorahConfig {
     let mut config = TorahConfig::default();
+    if series == "parsha" {
+        config.category = 23;
+    }
     if series == "qa" {
         config.series = Some(937);
         config.category = 102;
@@ -533,6 +578,10 @@ pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> 
     let mut merged = serde_json::to_value(default_torah_config(&e.series))
         .map_err(|_| "Cannot prepare Torah Anytime defaults")?;
     merged.as_object_mut().unwrap().extend(fields.clone());
+    // Zero was the old unset topic default, never a valid user selection.
+    if merged["category"] == 0 {
+        merged["category"] = serde_json::json!(default_torah_config(&e.series).category);
+    }
     let mut config: TorahConfig = serde_json::from_value(merged)
         .map_err(|_| "Configure Torah Anytime speaker and topic defaults in Settings.")?;
     if let Some(category) = e.torah_category {
@@ -540,6 +589,13 @@ pub fn effective_torah_config(e: &Episode, s: &Settings) -> Result<TorahConfig> 
         config.subcategory = e.torah_subcategory;
     } else if e.torah_subcategory.is_some() {
         return Err("Choose a topic before selecting a subtopic.".into());
+    }
+    if e.torah_category.is_none() && config.category == 23 && config.subcategory.is_none() {
+        config.subcategory = crate::torah_topics::guess_parsha(if e.parsha.trim().is_empty() {
+            &e.title
+        } else {
+            &e.parsha
+        });
     }
     crate::torah_topics::validate(config.category, config.subcategory)?;
     Ok(config)
@@ -731,6 +787,29 @@ pub fn torah_preview(e: &Episode, s: &Settings) -> TorahPreview {
 mod inherited_torah_defaults_tests {
     use super::*;
     #[test]
+    fn series_topic_defaults_match_their_content() {
+        for (series, category) in [("main", 102), ("qa", 102), ("parsha", 23)] {
+            let mut settings = Settings::default();
+            let episode = Episode::new(series, None, "UTC").unwrap();
+            for raw in ["", "{}", r#"{"category":0}"#] {
+                settings.series.get_mut(series).unwrap().torah_config = raw.into();
+                assert_eq!(
+                    effective_torah_config(&episode, &settings)
+                        .unwrap()
+                        .category,
+                    category
+                );
+            }
+            settings.series.get_mut(series).unwrap().torah_config = r#"{"category":8}"#.into();
+            assert_eq!(
+                effective_torah_config(&episode, &settings)
+                    .unwrap()
+                    .category,
+                8
+            );
+        }
+    }
+    #[test]
     fn legacy_qa_config_uses_the_category_shown_in_the_editor() {
         let mut s = Settings::default();
         let mut e = Episode::new("qa", None, "UTC").unwrap();
@@ -742,6 +821,41 @@ mod inherited_torah_defaults_tests {
         assert_eq!(effective_torah_config(&e, &s).unwrap().category, 8);
         e.torah_category = None;
         s.series.get_mut("qa").unwrap().torah_config = r#"{"category":0}"#.into();
-        assert!(effective_torah_config(&e, &s).is_err());
+        assert_eq!(effective_torah_config(&e, &s).unwrap().category, 102);
+    }
+}
+
+#[cfg(test)]
+mod hebrew_year_tests {
+    use super::*;
+    #[test]
+    fn year_changes_on_rosh_hashanah() {
+        for (date, expected) in [
+            ("2026-09-11", 5786),
+            ("2026-09-12", 5787),
+            ("2026-12-27", 5787),
+            ("2027-01-01", 5787),
+            ("2027-10-01", 5787),
+            ("2027-10-02", 5788),
+        ] {
+            assert_eq!(hebrew_year(date.parse().unwrap()), expected, "{date}");
+        }
+    }
+    #[test]
+    fn parsha_defaults_and_saved_unset_topics() {
+        let mut settings = Settings::default();
+        let mut episode = Episode::new("parsha", None, "America/New_York").unwrap();
+        episode.title = "Parshas Breishis".into();
+        settings.series.get_mut("parsha").unwrap().torah_config = r#"{"category":0}"#.into();
+        let config = effective_torah_config(&episode, &settings).unwrap();
+        assert_eq!((config.category, config.subcategory), (23, Some(45)));
+        episode.torah_category = Some(23);
+        episode.torah_subcategory = Some(46);
+        assert_eq!(
+            effective_torah_config(&episode, &settings)
+                .unwrap()
+                .subcategory,
+            Some(46)
+        );
     }
 }

@@ -1538,12 +1538,12 @@ mod tests {
 mod readiness_tests {
     use crate::domain::*;
     #[test]
-    fn absent_configuration_and_incomplete_media_block_submission() {
+    fn default_topic_does_not_bypass_required_media() {
         let s = Settings::default();
         let mut e = Episode::new("main", Some(1), &s.timezone).unwrap();
         assert!(!torah_preview(&e, &s).ready);
         e.title = "Title".into();
-        assert!(torah_snapshot(&e, &s).unwrap_err().contains("topic"));
+        assert!(torah_snapshot(&e, &s).unwrap_err().contains("Drive video"));
     }
     #[test]
     fn old_browser_episode_records_load_without_submission_field() {

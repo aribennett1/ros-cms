@@ -39,9 +39,73 @@ pub fn validate(category: i64, subcategory: Option<i64>) -> Result<()> {
     }
     Ok(())
 }
+// Aliases copied from TAT Scraper/classifyTopicNew.gs (the maintained classifier).
+// Only unambiguous textual Parsha matches are used; ambiguous titles remain unset.
+pub fn guess_parsha(title: &str) -> Option<i64> {
+    fn normalize(text: &str) -> String {
+        text.to_lowercase()
+            .chars()
+            .filter(|c| !"'’‘`״׳".contains(*c))
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || ('א'..='ת').contains(&c) {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    static ALIASES: OnceLock<std::collections::BTreeMap<String, Vec<String>>> = OnceLock::new();
+    let aliases = ALIASES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../src/data/parsha-aliases.json")).unwrap()
+    });
+    let text = format!(" {} ", normalize(title));
+    let mut hits: Vec<i64> = catalog()
+        .iter()
+        .find(|t| t.id == 23)?
+        .subtopics
+        .iter()
+        .filter(|sub| {
+            aliases
+                .get(&sub.id.to_string())
+                .into_iter()
+                .flatten()
+                .chain(std::iter::once(&sub.name))
+                .any(|alias| text.contains(&format!(" {} ", normalize(alias))))
+        })
+        .map(|sub| sub.id)
+        .collect();
+    // A combined reading takes precedence over either of its components.
+    for (combined, a, b) in [
+        (224, 66, 67),
+        (222, 71, 72),
+        (100003, 73, 74),
+        (223, 76, 77),
+        (100082, 95, 96),
+    ] {
+        if hits.contains(&combined) {
+            hits.retain(|id| *id != a && *id != b);
+        }
+    }
+    if hits.len() == 1 {
+        Some(hits[0])
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guesses_only_unambiguous_parsha_names() {
+        assert_eq!(guess_parsha("Parshas Breishis"), Some(45));
+        assert_eq!(guess_parsha("Vayakhel-Pekudei"), Some(224));
+        assert_eq!(guess_parsha("Noach and Lech Lecha"), None);
+        assert_eq!(guess_parsha("Growing together"), None);
+    }
     #[test]
     fn catalog_ids_and_parent_relationships_are_valid() {
         use std::collections::HashSet;

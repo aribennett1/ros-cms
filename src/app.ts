@@ -1,3 +1,4 @@
+import parshaAliases from "./data/parsha-aliases.json";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { EpisodeView } from "./types/EpisodeView";
@@ -310,7 +311,7 @@ function editor() {
     return dashboard();
   }
   const d = derived(e, state.settings);
-  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace publishing</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work, and permanently deletes its staged Drive video and thumbnail, including copies in Trash. Moves the selected local audio, video, and thumbnail files to this Mac’s Trash. Published posts are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="torah-topic-fields">${torahEpisodeTopics(e)}</div><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
+  return `<button class="back" data-action="episodes">${icon("back")} All episodes</button><div class="heading"><div><div class="eyebrow">${esc(SERIES[e.series].name)}</div><h1 id="editor-heading">${esc(e.title || "Untitled episode")}</h1><p class="subtitle">Prepare in any order. Your changes save automatically.</p></div><span id="editor-status">${badge(episodeStatus(e))}</span></div><div class="editor-grid"><div><section class="card"><h2>Episode details</h2><div class="fields">${input("Episode title", "title", e.title, "text", "full")}${e.series === "main" ? input("Episode number", "number", e.number, "number") + '<p class="meta">Suggested from local records. Remote numbering is not yet verified.</p>' : ""}${e.series === "parsha" ? input("Parsha", "parsha", e.parsha) + input("Hebrew year", "year", e.year, "number") : ""}${input("Publication date", "date", e.date, "date")}${input("Publication time", "time", e.time, "time")}<label class="field full"><span>Publication timezone</span><select data-field="timezone">${["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Asia/Jerusalem", "Europe/London", "UTC"].map((z) => `<option ${e.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select><small id="schedule-preview">${schedulePreview(e)}</small></label></div></section><section class="card"><h2>Media files</h2><p>Select each file when it’s ready. YouTube and Drive uploads run independently once connected.</p>${uploadControl(e, "audio", "Podcast audio", "MP3 audio", ".mp3,audio/mpeg")}${uploadControl(e, "video", "Episode video", "Uploaded privately to YouTube and staged in Drive", "video/*")}${uploadControl(e, "thumbnail", "Episode thumbnail", "Staged in Drive and applied to YouTube", "image/jpeg,image/png")}<div class="meta">Media streams from disk. Local file references and resumable upload sessions survive app restarts.</div></section>${e.series === "main" ? `<section class="card"><h2>Sponsorship</h2><label class="field"><span>Sponsorship message</span><textarea data-field="sponsorship" placeholder="Add this episode’s dedication or sponsor…">${esc(e.sponsorship)}</textarea><small>Used separately for Squarespace. Also included in the generated video description unless you use an explicit override.</small></label></section>` : ""}<section class="card"><h2>Video description & URL</h2><label class="field"><span>Full show notes (YouTube and Torah Anytime)</span><textarea data-field="showNotes" rows="6">${esc(e.showNotes || "")}</textarea><small>Included in the generated video description. Never copied into Squarespace podcast fields or excerpts.</small></label><label class="field"><span>Full video description <button class="reset" data-action="reset-description" type="button">Use template</button></span><textarea id="description-field" data-field="descriptionOverride" rows="7">${esc(d.description)}</textarea><small>Editing creates an override that is retained when other fields change.</small></label><label class="field"><span>URL slug <button class="reset" data-action="reset-slug" type="button">Generate automatically</button></span><input id="slug-field" data-field="slugOverride" value="${esc(d.slug)}"></label><div class="section-label">Generated description preview</div><div class="preview" id="description-preview">${esc(d.description) || "Add a description template in Settings."}</div></section></div><div><section class="card"><h2>Platform activity</h2><p>Each destination tracks its own progress. Native schedules must be confirmed before an episode is marked scheduled.</p><div id="operations">${operations(e)}</div></section><section class="card"><h2>Episode links</h2><div id="remote-links">${remoteLinks(e)}</div></section><section class="card"><h2>Squarespace publishing</h2><div id="squarespace-plan">${squarespacePlan(e)}</div></section><section class="card"><h2>Remove local episode</h2><p>Removes this episode and its queued work, and permanently deletes its staged Drive video and thumbnail, including copies in Trash. Moves the selected local audio, video, and thumbnail files to this Mac’s Trash. Published posts are retained.</p><button data-action="remove-local" data-id="${esc(e.id)}">Remove from this Mac…</button></section><section class="card"><h2>Torah Anytime</h2><p>Review the prepared information before submitting. Your episode is never submitted automatically.</p><div id="torah-topic-fields">${torahEpisodeTopics(e)}</div><div id="submission-preview">${torahPreview(e)}</div></section></div></div>`;
 }
 function schedulePreview(e) {
   try {
@@ -410,7 +411,7 @@ function safeLink(url) {
 const defaultTorahConfig: TorahConfig = {
   speaker: 256,
   series: null,
-  category: 0,
+  category: 102,
   subcategory: null,
   language: 1,
   projects: [1],
@@ -425,8 +426,9 @@ function readTorahConfig(series: string): TorahConfig {
     throw new Error("Torah Anytime configuration must be a JSON object.");
   return {
     ...defaultTorahConfig,
-    ...(series === "qa" ? { series: 937, category: 102 } : {}),
+    ...(series === "qa" ? { series: 937 } : {}),
     ...value,
+    category: value.category || (series === "parsha" ? 23 : 102),
   };
 }
 function topicName(id: number | null | undefined) {
@@ -456,6 +458,46 @@ function taxonomyOptions(
     )
     .join("")}`;
 }
+function guessParsha(e: EpisodeView): number | null {
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/['’‘`״׳]/g, "")
+      .replace(/[^a-z0-9א-ת]+/g, " ")
+      .trim();
+  const text = ` ${normalize(e.parsha.trim() || e.title)} `;
+  const aliases = parshaAliases as Record<string, string[]>;
+  let hits = (torahTopics.find((t) => t.id === 23)?.subtopics || [])
+    .filter((sub) =>
+      [...(aliases[sub.id] || []), sub.name].some((alias) =>
+        text.includes(` ${normalize(alias)} `),
+      ),
+    )
+    .map((sub) => sub.id);
+  for (const [combined, a, b] of [
+    [224, 66, 67],
+    [222, 71, 72],
+    [100003, 73, 74],
+    [223, 76, 77],
+    [100082, 95, 96],
+  ]) {
+    if (hits.includes(combined))
+      hits = hits.filter((id) => id !== a && id !== b);
+  }
+  return hits.length === 1 ? hits[0] : null;
+}
+function episodeTorahConfig(e: EpisodeView): TorahConfig {
+  const config = readTorahConfig(e.series);
+  if (e.torahCategory != null)
+    return {
+      ...config,
+      category: e.torahCategory,
+      subcategory: e.torahSubcategory ?? null,
+    };
+  if (config.category === 23 && config.subcategory == null)
+    config.subcategory = guessParsha(e);
+  return config;
+}
 function torahEpisodeTopics(e: EpisodeView) {
   let defaults: TorahConfig;
   try {
@@ -465,9 +507,11 @@ function torahEpisodeTopics(e: EpisodeView) {
   }
   const inherited = e.torahCategory == null;
   const category = e.torahCategory ?? defaults.category;
-  const subcategory = inherited ? defaults.subcategory : e.torahSubcategory;
+  const subcategory = inherited
+    ? episodeTorahConfig(e).subcategory
+    : e.torahSubcategory;
   const children = torahTopics.find((t) => t.id === category)?.subtopics || [];
-  return `<label class="field"><span>Torah Anytime topic</span><select aria-label="Torah Anytime topic" data-torah-topic>${taxonomyOptions(torahTopics, e.torahCategory ?? null, `Use series default — ${topicName(defaults.category)}`)}</select></label><label class="field"><span>Torah Anytime subtopic</span><select aria-label="Torah Anytime subtopic" data-torah-subtopic ${inherited || !children.length ? "disabled" : ""}>${inherited ? `<option>${esc(subtopicName(category, subcategory))} (series default)</option>` : taxonomyOptions(children, subcategory ?? null, children.length ? "No subtopic" : "No subtopics for this topic")}</select></label><p>Select a topic to override the series default for this episode. Topic changes clear the previous subtopic. Submission saves the reviewed IDs in its immutable snapshot.</p>`;
+  return `<label class="field"><span>Torah Anytime topic</span><select aria-label="Torah Anytime topic" data-torah-topic>${taxonomyOptions(torahTopics, e.torahCategory ?? null, `Use series default — ${topicName(defaults.category)}`)}</select></label><label class="field"><span>Torah Anytime subtopic</span><select aria-label="Torah Anytime subtopic" data-torah-subtopic ${inherited || !children.length ? "disabled" : ""}>${inherited ? `<option>${esc(subtopicName(category, subcategory))} (automatic)</option>` : taxonomyOptions(children, subcategory ?? null, children.length ? "No subtopic" : "No subtopics for this topic")}</select></label><p>Select a topic to override the series default for this episode. Topic changes clear the previous subtopic. Submission saves the reviewed IDs in its immutable snapshot.</p>`;
 }
 function torahDefaults(series: string) {
   let config: TorahConfig;
@@ -488,15 +532,7 @@ function torahPreview(e: EpisodeView) {
       : e.torahSubmission?.snapshot;
   let config: TorahConfig | undefined;
   try {
-    config = reviewed?.config || {
-      ...readTorahConfig(e.series),
-      ...(e.torahCategory == null
-        ? {}
-        : {
-            category: e.torahCategory,
-            subcategory: e.torahSubcategory ?? null,
-          }),
-    };
+    config = reviewed?.config || episodeTorahConfig(e);
   } catch {
     /* Readiness preview explains missing configuration. */
   }
