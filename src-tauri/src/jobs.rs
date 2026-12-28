@@ -82,7 +82,7 @@ impl Database {
     }
     pub fn claim(&self) -> Result<Option<Job>> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
-        let text:Option<String>=c.query_row("SELECT document FROM jobs j WHERE state='Pending' AND next_attempt<=?1 AND NOT EXISTS (SELECT 1 FROM episode_removals removal WHERE removal.episode_id=j.episode_id) AND NOT EXISTS (SELECT 1 FROM jobs running WHERE running.episode_id=j.episode_id AND (CASE WHEN running.operation IN ('audio','audioRename','audioCleanup') THEN 'backblaze' WHEN running.operation IN ('driveVideo','driveVideoSharing','driveVideoCleanup') THEN 'driveVideoResource' WHEN running.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN running.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE running.operation END)=(CASE WHEN j.operation IN ('audio','audioRename','audioCleanup') THEN 'backblaze' WHEN j.operation IN ('driveVideo','driveVideoSharing','driveVideoCleanup') THEN 'driveVideoResource' WHEN j.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN j.operation IN ('youtubeMetadata','youtubeThumbnail') THEN 'youtubeResource' ELSE j.operation END) AND running.state='Running' ) ORDER BY rowid LIMIT 1",[Utc::now().timestamp()],|r|r.get(0)).optional().map_err(|_|"Cannot read job queue")?;
+        let text:Option<String>=c.query_row("SELECT document FROM jobs j WHERE state='Pending' AND next_attempt<=?1 AND NOT EXISTS (SELECT 1 FROM episode_removals removal WHERE removal.episode_id=j.episode_id) AND NOT EXISTS (SELECT 1 FROM jobs running WHERE running.episode_id=j.episode_id AND (CASE WHEN running.operation IN ('audio','audioRename','audioCleanup') THEN 'backblaze' WHEN running.operation IN ('driveVideo','driveVideoSharing','driveVideoCleanup') THEN 'driveVideoResource' WHEN running.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN running.operation IN ('youtube','youtubeMetadata','youtubeThumbnail','youtubeCleanup','squarespace') THEN 'youtubeResource' ELSE running.operation END)=(CASE WHEN j.operation IN ('audio','audioRename','audioCleanup') THEN 'backblaze' WHEN j.operation IN ('driveVideo','driveVideoSharing','driveVideoCleanup') THEN 'driveVideoResource' WHEN j.operation IN ('torahIngest','torahSubmit') THEN 'torahResource' WHEN j.operation IN ('youtube','youtubeMetadata','youtubeThumbnail','youtubeCleanup','squarespace') THEN 'youtubeResource' ELSE j.operation END) AND running.state='Running' ) ORDER BY rowid LIMIT 1",[Utc::now().timestamp()],|r|r.get(0)).optional().map_err(|_|"Cannot read job queue")?;
         let Some(text) = text else { return Ok(None) };
         let mut job: Job = serde_json::from_str(&text).map_err(|_| "Invalid saved job")?;
         job.state = "Running".into();
@@ -283,6 +283,62 @@ pub fn complete(job: &mut Job, outcome: std::result::Result<(), Failure>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_cleanup_serializes_with_upload_metadata_and_website() {
+        for operation in [
+            "youtube",
+            "youtubeMetadata",
+            "youtubeThumbnail",
+            "squarespace",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dir.path().join("db")).unwrap();
+            let e = Episode::new("qa", None, "UTC").unwrap();
+            db.insert(&e).unwrap();
+            db.queue(&e, "youtubeCleanup", "new-id".into()).unwrap();
+            db.queue(&e, operation, "desired".into()).unwrap();
+            let mut cleanup = db.claim().unwrap().unwrap();
+            assert_eq!(cleanup.operation, "youtubeCleanup");
+            assert!(db.claim().unwrap().is_none());
+            assert!(db.select_media(&e.id, "video", Media::default()).is_err());
+            cleanup.state = "Completed".into();
+            db.save_job(&cleanup).unwrap();
+            assert_eq!(db.claim().unwrap().unwrap().operation, operation);
+        }
+    }
+    #[test]
+    fn media_replacement_retains_original_until_upload_and_blocks_ambiguous_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db")).unwrap();
+        let mut e = Episode::new("qa", None, "UTC").unwrap();
+        e.remote.insert(
+            "youtube".into(),
+            Resource {
+                id: "original".into(),
+                ..Default::default()
+            },
+        );
+        db.insert(&e).unwrap();
+        db.select_media(
+            &e.id,
+            "video",
+            Media {
+                identity: "replacement".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.get(&e.id).unwrap().remote["youtube"].id, "original");
+        db.queue(&e, "youtube", "replacement".into()).unwrap();
+        let mut job = db.claim().unwrap().unwrap();
+        job.state = "Review required".into();
+        db.save_job(&job).unwrap();
+        assert!(db.select_media(&e.id, "video", Media::default()).is_err());
+        assert_eq!(
+            db.get(&e.id).unwrap().media["video"].identity,
+            "replacement"
+        );
+    }
     #[test]
     fn dedup_and_ambiguous_recovery() {
         let d = tempfile::tempdir().unwrap();

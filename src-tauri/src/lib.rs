@@ -321,7 +321,8 @@ async fn select_media(
         path: path.to_string_lossy().to_string(),
     };
     let settings = state.db.settings()?;
-    let result=state.db.update(&id,|e|{if kind=="video"&&e.remote.contains_key("youtube")&&e.media.get("video").is_some_and(|old|old.identity!=media.identity){return Err("YouTube video replacement requires a separate reviewed workflow; the existing video is retained".into())}e.media.insert(kind,media);e.updated_at=chrono::Utc::now().to_rfc3339();e.revision+=1;Ok(view(e.clone(),&settings))})?;
+    state.db.select_media(&id, &kind, media)?;
+    let result = view(state.db.get(&id)?, &settings);
     let _ = state.handle.emit("episode-changed", &id);
     Ok(Some(result))
 }

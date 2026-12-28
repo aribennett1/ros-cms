@@ -38,7 +38,7 @@ fn drive_upload_fingerprint(e: &Episode, operation: &str) -> Option<String> {
         _ => Some(media.identity.clone()),
     }
 }
-fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
+pub(crate) fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<String> {
     let d = derive(e, s);
     match operation {
         "driveVideoSharing" => e.remote.get("driveVideo").map(|r| r.id.clone()),
@@ -53,7 +53,12 @@ fn current_fingerprint(e: &Episode, s: &Settings, operation: &str) -> Option<Str
             .remote
             .get("audio")
             .map(|r| fingerprint(&(r.identity.as_str(), d.object_name))),
-        "youtube" => e.media.get("video").map(|m| m.identity.clone()),
+        "youtubeCleanup" => e.remote.get("youtube").map(|r| r.id.clone()),
+        "youtube" => e.media.get("video").map(|m| match e.remote.get("youtube") {
+            Some(r) if r.identity != m.identity => fingerprint(&(&m.identity, &r.id)),
+            Some(r) if !r.object_name.is_empty() => r.object_name.clone(),
+            _ => m.identity.clone(),
+        }),
         "driveVideo" | "driveThumbnail" => drive_upload_fingerprint(e, operation),
         "youtubeThumbnail" => e.remote.get("youtube").and_then(|r| {
             e.media
@@ -101,6 +106,12 @@ pub(crate) fn automatic_operations(e: &Episode, s: &Settings) -> Vec<&'static st
                 }
             }
         }
+    }
+    if e.remote
+        .get("youtube")
+        .is_some_and(|r| !google::replacement_sources(r).is_empty())
+    {
+        ops.push("youtubeCleanup");
     }
     let d = derive(e, s);
     if enabled.iter().any(|p| p == "backblaze")
@@ -311,24 +322,27 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
             })?;
         }
         "youtube" | "driveVideo" | "driveThumbnail" => {
-            if job.operation == "youtube" && e.remote.contains_key("youtube") {
-                return Err(Failure::permanent(
-                    "A YouTube video is already attached. Replacement requires explicit review.",
-                ));
-            }
             let result = google::upload(state.clone(), job, &e).await?;
             state.db.update(&e.id, |e| {
                 let mut result = result;
-                if matches!(job.operation.as_str(), "driveVideo" | "driveThumbnail") {
+                if matches!(
+                    job.operation.as_str(),
+                    "youtube" | "driveVideo" | "driveThumbnail"
+                ) {
                     result.object_name = job.fingerprint.clone();
                 }
                 if let Some(old) = e.remote.get(&job.operation) {
-                    result.previous.push(old.clone());
+                    if old.id != result.id {
+                        result.previous.push(old.clone());
+                    } else {
+                        result.previous = old.previous.clone();
+                    }
                 }
                 e.remote.insert(job.operation.clone(), result);
                 Ok(())
             })?;
         }
+        "youtubeCleanup" => google::cleanup_replaced_videos(&state, job).await?,
         "audioCleanup" => backblaze::cleanup_renames(&state, job, &e).await?,
         "driveVideoSharing" => google::share_for_torah(&state, &e).await?,
         "torahIngest" => {
@@ -371,6 +385,56 @@ async fn execute(state: Arc<AppState>, job: &mut Job) -> std::result::Result<(),
 #[cfg(test)]
 mod publishing_tests {
     use super::*;
+    #[test]
+    fn replacement_uploads_and_cleanup_have_distinct_restart_safe_checkpoints() {
+        let settings = Settings::default();
+        let mut e = Episode::new("qa", None, "UTC").unwrap();
+        e.media.insert(
+            "video".into(),
+            Media {
+                identity: "new-file".into(),
+                ..Default::default()
+            },
+        );
+        let old = Resource {
+            id: "original".into(),
+            identity: "old-file".into(),
+            ..Default::default()
+        };
+        e.remote.insert("youtube".into(), old.clone());
+        assert!(automatic_operations(&e, &settings).contains(&"youtube"));
+        let upload_fp = current_fingerprint(&e, &settings, "youtube").unwrap();
+        assert_ne!(upload_fp, "new-file");
+        e.remote.insert(
+            "youtube".into(),
+            Resource {
+                id: "replacement".into(),
+                identity: "new-file".into(),
+                object_name: upload_fp.clone(),
+                previous: vec![old],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            current_fingerprint(&e, &settings, "youtube"),
+            Some(upload_fp)
+        );
+        let ops = automatic_operations(&e, &settings);
+        assert!(!ops.contains(&"youtube"));
+        assert!(ops.contains(&"youtubeCleanup"));
+        assert_eq!(
+            current_fingerprint(&e, &settings, "youtubeCleanup"),
+            Some("replacement".into())
+        );
+        e.remote.get_mut("youtube").unwrap().previous[0].deleted_at = Some("deleted".into());
+        assert!(!automatic_operations(&e, &settings).contains(&"youtubeCleanup"));
+        // Choosing a previously uploaded file must create a fresh upload, not reuse its completed job.
+        e.media.get_mut("video").unwrap().identity = "old-file".into();
+        assert_ne!(
+            current_fingerprint(&e, &settings, "youtube"),
+            Some("old-file".into())
+        );
+    }
     #[test]
     fn description_edit_restores_missing_drive_files_with_fresh_upload_checkpoints() {
         let mut settings = Settings::default();

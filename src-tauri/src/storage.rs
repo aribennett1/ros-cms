@@ -156,6 +156,35 @@ impl Database {
         .map_err(|_| "Cannot create episode")?;
         Ok(())
     }
+    pub fn select_media(&self, id: &str, kind: &str, media: Media) -> Result<()> {
+        let c = self.0.lock().map_err(|_| "Database lock failed")?;
+        let busy: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE episode_id=?1 AND state IN ('Running','Review required') AND (operation='youtubeCleanup' OR (?2='video' AND operation IN ('youtube','youtubeMetadata','youtubeThumbnail','squarespace','driveVideo'))))",
+            params![id, kind], |r| r.get(0),
+        ).map_err(|_| "Cannot check active operations")?;
+        if busy {
+            return Err("Wait for active operations to finish and resolve any remote review before replacing media.".into());
+        }
+        let raw: String = c
+            .query_row("SELECT document FROM episodes WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "Episode not found")?;
+        let mut e: Episode = serde_json::from_str(&raw).map_err(|_| "Invalid saved episode")?;
+        e.media.insert(kind.into(), media);
+        e.updated_at = chrono::Utc::now().to_rfc3339();
+        e.revision += 1;
+        c.execute(
+            "UPDATE episodes SET revision=?2,document=?3 WHERE id=?1",
+            params![
+                id,
+                e.revision,
+                serde_json::to_string(&e).map_err(|_| "Invalid episode")?
+            ],
+        )
+        .map_err(|_| "Cannot save media")?;
+        Ok(())
+    }
     // Always reload within the same mutex: job completion can't overwrite newer metadata.
     pub fn update<F, T>(&self, id: &str, f: F) -> Result<T>
     where

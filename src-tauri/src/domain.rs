@@ -114,6 +114,10 @@ pub struct Resource {
     pub episode_id: String,
     pub previous: Vec<Resource>,
     #[serde(default)]
+    pub youtube_notice: Option<String>,
+    #[serde(default)]
+    pub youtube_cleanup_status: Option<String>,
+    #[serde(default)]
     pub deleted_at: Option<String>,
 }
 impl Resource {

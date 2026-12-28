@@ -351,6 +351,37 @@ pub(crate) async fn youtube_video_access(state: &AppState, id: &str) -> Outcome<
     require_video_channel(&value["items"][0], &channel)
 }
 pub async fn upload(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Resource> {
+    let mut notice = None;
+    if job.operation == "youtube" {
+        if let Some(old) = e.remote.get("youtube") {
+            if job.result.as_ref().and_then(|r| r["id"].as_str()) == Some(old.id.as_str()) {
+                notice = old.youtube_notice.clone();
+            } else {
+                let url = format!(
+                    "https://www.googleapis.com/youtube/v3/videos?part=snippet,status&id={}",
+                    urlencoding::encode(&old.id)
+                );
+                let current =
+                    json_request(&state, "youtube", reqwest::Method::GET, &url, None).await?;
+                if let Some(status) = replacement_disposition(&current, Utc::now())? {
+                    notice = Some(replacement_notice(&old.id, status));
+                    state.db.update(&e.id, |episode| {
+                        if let Some(resource) = episode.remote.get_mut("youtube") {
+                            resource.youtube_notice = notice.clone();
+                            resource.youtube_cleanup_status = Some(status.into());
+                        }
+                        Ok(())
+                    })?;
+                    let _ = state.handle.emit("episode-changed", &e.id);
+                }
+            }
+        }
+    }
+    let mut result = upload_inner(state, job, e).await?;
+    result.youtube_notice = notice;
+    Ok(result)
+}
+async fn upload_inner(state: Arc<AppState>, job: &mut Job, e: &Episode) -> Outcome<Resource> {
     let key = &job.operation;
     let (kind, account) = match key.as_str() {
         "youtube" => ("video", "youtube"),
@@ -1311,4 +1342,368 @@ mod channel_tests {
         let loaded: Settings = serde_json::from_value(settings).unwrap();
         assert_eq!(loaded.youtube_channel_id, "@RabbiOrlofsky");
     }
+}
+
+// Keep the complete chain so retries and restarts can finish deletion without another upload.
+pub(crate) fn replacement_sources(resource: &Resource) -> Vec<String> {
+    fn collect(resource: &Resource, current: &str, ids: &mut Vec<String>) {
+        if resource.id != current
+            && !resource.id.is_empty()
+            && resource.deleted_at.is_none()
+            && resource.youtube_cleanup_status.is_none()
+            && !ids.contains(&resource.id)
+        {
+            ids.push(resource.id.clone());
+        }
+        for previous in &resource.previous {
+            collect(previous, current, ids);
+        }
+    }
+    let mut ids = vec![];
+    for old in &resource.previous {
+        collect(old, &resource.id, &mut ids);
+    }
+    ids
+}
+pub(crate) async fn cleanup_replaced_videos(state: &AppState, job: &Job) -> Outcome<()> {
+    let e = state.db.get(&job.episode_id)?;
+    let settings = state.db.settings()?;
+    if !settings.series[&e.series]
+        .enabled
+        .iter()
+        .any(|platform| platform == "youtube")
+    {
+        return Err(Failure::waiting(
+            "Enable YouTube to resume original-video cleanup",
+        ));
+    }
+    let current = e
+        .remote
+        .get("youtube")
+        .ok_or_else(|| Failure::permanent("No replacement video saved"))?;
+    if !current.verified
+        || current.id != job.fingerprint
+        || e.media
+            .get("video")
+            .is_none_or(|m| m.identity != current.identity)
+    {
+        return Err(Failure::waiting(
+            "Waiting for the current replacement upload",
+        ));
+    }
+    youtube_video_access(state, &current.id).await?;
+    let url = format!(
+        "https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id={}",
+        urlencoding::encode(&current.id)
+    );
+    let checked = json_request(state, "youtube", reqwest::Method::GET, &url, None).await?;
+    match checked["items"][0]["processingDetails"]["processingStatus"].as_str() {
+        Some("succeeded") => {}
+        Some("failed" | "terminated") => {
+            return Err(Failure::permanent(
+                "Replacement processing failed. Original video retained.",
+            ))
+        }
+        _ => return Err(Failure::waiting(
+            "Waiting for YouTube to finish processing the replacement. Original video retained.",
+        )),
+    }
+    let thumbnail_ready = e.media.get("thumbnail").is_some_and(|m| {
+        e.operations.get("youtubeThumbnail").is_some_and(|op| {
+            op.status == "Synchronized"
+                && op.fingerprint == fingerprint(&(&current.id, &m.identity))
+        })
+    });
+    if !thumbnail_ready {
+        return Err(Failure::waiting(
+            "Waiting for the replacement thumbnail before deleting the original video",
+        ));
+    }
+    if !e.operations.get("youtubeMetadata").is_some_and(|op| {
+        matches!(op.status.as_str(), "Scheduled" | "Synchronized")
+            && Some(op.fingerprint.clone())
+                == crate::sync::current_fingerprint(&e, &settings, "youtubeMetadata")
+    }) {
+        return Err(Failure::waiting(
+            "Waiting for replacement metadata and schedule before deleting the original video",
+        ));
+    }
+    check_metadata(state, &e, job).await?;
+    if e.remote.contains_key("squarespace")
+        && !e.operations.get("squarespace").is_some_and(|op| {
+            matches!(op.status.as_str(), "Scheduled" | "Synchronized")
+                && op.fingerprint == super::squarespace_plan::draft_fingerprint(&e, &settings)
+        })
+    {
+        return Err(Failure::waiting(
+            "Waiting for the website to use the replacement video before deleting the original",
+        ));
+    }
+    if e.remote.contains_key("squarespace") {
+        state.squarespace.verify_video_link(&e, &settings).await?;
+    }
+    let (access, channel) = youtube_access(state).await?;
+    for id in replacement_sources(current) {
+        let disposition = cleanup_youtube_video(
+            &state.http,
+            &access,
+            "https://www.googleapis.com/youtube/v3",
+            &id,
+            &channel,
+        )
+        .await?;
+        let notice = if disposition == "deleted" {
+            None
+        } else {
+            Some(replacement_notice(&id, disposition))
+        };
+        state.db.update(&e.id, |episode| {
+            if let Some(resource) = episode.remote.get_mut("youtube") {
+                if let Some(old) = resource.find_mut(&id) {
+                    old.youtube_cleanup_status = Some(disposition.into());
+                    if disposition == "deleted" {
+                        old.deleted_at = Some(Utc::now().to_rfc3339());
+                    }
+                }
+                if let Some(notice) = &notice {
+                    resource.youtube_notice = Some(notice.clone());
+                }
+            }
+            Ok(())
+        })?;
+        state.db.record_sync(job, "replacement_cleanup", json!({"videoId":id,"replacementId":current.id,"disposition":disposition,"notice":notice}));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+    use crate::integrations::torah_anytime::tests::{http_fixture, Reply};
+    fn reply(method: &'static str, path: &str, status: u16, body: Value) -> Reply {
+        Reply {
+            method,
+            path: path.into(),
+            status,
+            body: if status == 204 {
+                String::new()
+            } else {
+                body.to_string()
+            },
+            bearer: Some("fixture-token"),
+            expected: None,
+        }
+    }
+    #[tokio::test]
+    async fn public_unlisted_private_unscheduled_and_missing_videos_never_send_delete() {
+        for (status, expected) in [
+            (
+                json!({"privacyStatus":"public","publishAt":"2099-01-01T00:00:00Z"}),
+                "retained",
+            ),
+            (
+                json!({"privacyStatus":"unlisted","publishAt":"2099-01-01T00:00:00Z"}),
+                "retained",
+            ),
+            (json!({"privacyStatus":"private"}), "retained"),
+            (
+                json!({"privacyStatus":"private","publishAt":"2000-01-01T00:00:00Z"}),
+                "retained",
+            ),
+            (
+                json!({"privacyStatus":"private","publishAt":"invalid"}),
+                "retained",
+            ),
+            (Value::Null, "notFound"),
+        ] {
+            let items = if status.is_null() {
+                json!([])
+            } else {
+                json!([{"id":"old","snippet":{"channelId":"channel"},"status":status}])
+            };
+            let (api, server) = http_fixture(vec![reply(
+                "GET",
+                "/videos?part=snippet%2Cstatus&id=old",
+                200,
+                json!({"items":items}),
+            )])
+            .await;
+            let disposition = cleanup_youtube_video(
+                &reqwest::Client::new(),
+                "fixture-token",
+                &api,
+                "old",
+                "channel",
+            )
+            .await
+            .unwrap();
+            assert_eq!(disposition, expected);
+            let notice = replacement_notice("old", disposition);
+            assert!(notice.contains(if expected == "notFound" {
+                "not found"
+            } else {
+                "no longer scheduled"
+            }));
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn scheduled_video_is_deleted_and_delete_404_is_reported_as_missing() {
+        for (status, expected) in [(204, "deleted"), (404, "notFound")] {
+            let (api, server) = http_fixture(vec![
+                reply("GET", "/videos?part=snippet%2Cstatus&id=old", 200, json!({"items":[{"id":"old","snippet":{"channelId":"channel"},"status":{"privacyStatus":"private","publishAt":"2099-01-01T00:00:00Z"}}]})),
+                reply("DELETE", "/videos?id=old", status, json!({})),
+            ]).await;
+            assert_eq!(
+                cleanup_youtube_video(
+                    &reqwest::Client::new(),
+                    "fixture-token",
+                    &api,
+                    "old",
+                    "channel"
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn lookup_failure_or_wrong_channel_never_authorizes_delete() {
+        for (status, body) in [
+            (403, json!({})),
+            (200, json!({})),
+            (
+                200,
+                json!({"items":[{"snippet":{"channelId":"other"},"status":{"privacyStatus":"private","publishAt":"2099-01-01T00:00:00Z"}}]}),
+            ),
+        ] {
+            let (api, server) = http_fixture(vec![reply(
+                "GET",
+                "/videos?part=snippet%2Cstatus&id=old",
+                status,
+                body,
+            )])
+            .await;
+            assert!(cleanup_youtube_video(
+                &reqwest::Client::new(),
+                "fixture-token",
+                &api,
+                "old",
+                "channel"
+            )
+            .await
+            .is_err());
+            server.await.unwrap();
+        }
+    }
+    #[test]
+    fn cleanup_excludes_current_deleted_and_duplicate_ids_but_walks_history() {
+        let resource = Resource {
+            id: "current".into(),
+            previous: vec![
+                Resource {
+                    id: "old".into(),
+                    previous: vec![Resource {
+                        id: "older".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Resource {
+                    id: "old".into(),
+                    ..Default::default()
+                },
+                Resource {
+                    id: "deleted".into(),
+                    deleted_at: Some("done".into()),
+                    ..Default::default()
+                },
+                Resource {
+                    id: "retained".into(),
+                    youtube_cleanup_status: Some("retained".into()),
+                    ..Default::default()
+                },
+                Resource {
+                    id: "current".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(replacement_sources(&resource), vec!["old", "older"]);
+        // Old saved records deserialize without replacement notification data.
+        let mut serialized = serde_json::to_value(&resource).unwrap();
+        serialized.as_object_mut().unwrap().remove("youtubeNotice");
+        let restored: Resource = serde_json::from_value(serialized).unwrap();
+        assert!(restored.youtube_notice.is_none());
+    }
+}
+
+// Only an explicit, future YouTube schedule permits deletion.
+fn replacement_disposition(
+    value: &Value,
+    now: chrono::DateTime<Utc>,
+) -> Outcome<Option<&'static str>> {
+    let items = value["items"]
+        .as_array()
+        .ok_or_else(|| Failure::permanent("Invalid YouTube video lookup. No video was deleted."))?;
+    let Some(video) = items.first() else {
+        return Ok(Some("notFound"));
+    };
+    let scheduled = video["status"]["privacyStatus"] == "private"
+        && video["status"]["publishAt"]
+            .as_str()
+            .and_then(|when| chrono::DateTime::parse_from_rfc3339(when).ok())
+            .is_some_and(|when| when > now);
+    Ok(if scheduled { None } else { Some("retained") })
+}
+fn replacement_notice(id: &str, disposition: &str) -> String {
+    if disposition == "notFound" {
+        format!("Old YouTube video {id} was not deleted because it was not found. The replacement upload can continue.")
+    } else {
+        format!("Old YouTube video {id} is no longer scheduled and was not deleted. The replacement upload can continue.")
+    }
+}
+async fn cleanup_youtube_video(
+    http: &reqwest::Client,
+    access: &str,
+    api: &str,
+    id: &str,
+    channel: &str,
+) -> Outcome<&'static str> {
+    let url = format!("{api}/videos");
+    let response = super::response(
+        http.get(&url)
+            .query(&[("part", "snippet,status"), ("id", id)])
+            .bearer_auth(access)
+            .send()
+            .await,
+    )
+    .await?;
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|_| Failure::permanent("Invalid YouTube video response. No video was deleted."))?;
+    if let Some(disposition) = replacement_disposition(&value, Utc::now())? {
+        return Ok(disposition);
+    }
+    require_video_channel(&value["items"][0], channel)?;
+    let response = http
+        .delete(&url)
+        .query(&[("id", id)])
+        .bearer_auth(access)
+        .send()
+        .await
+        .map_err(|_| {
+            Failure::transient(
+                "YouTube deletion response was interrupted. Retry cleanup to check the old video.",
+            )
+        })?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok("notFound");
+    }
+    super::response(Ok(response)).await?;
+    Ok("deleted")
 }

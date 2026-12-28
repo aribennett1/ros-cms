@@ -8,6 +8,27 @@ use crate::{
 };
 type Outcome<T> = std::result::Result<T, Failure>;
 impl Squarespace {
+    pub(crate) async fn verify_video_link(&self, e: &Episode, settings: &Settings) -> Outcome<()> {
+        let Some(post) = e.remote.get("squarespace") else {
+            return Ok(());
+        };
+        let _guard = self.operation.lock().await;
+        let mut session = self.saved().map_err(Failure::authentication)?;
+        let actual = self
+            .full_draft_post(
+                &settings.series[&e.series].collection_id,
+                &post.id,
+                &mut session,
+            )
+            .await?;
+        let plan = squarespace_plan::plan(e, settings, &derive(e, settings));
+        let expected = main_draft(actual.clone(), &post.identity, &plan)?;
+        if actual["body"]["layout"] != expected["body"]["layout"] {
+            return Err(Failure::waiting("Website content does not yet match the replacement video. Original video retained."));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn verify_audio_link(&self, e: &Episode, settings: &Settings) -> Outcome<()> {
         let Some(post) = e.remote.get("squarespace") else {
             return Ok(());

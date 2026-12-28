@@ -15,6 +15,7 @@ const OP_NAMES: Record<string, string> = {
   audioRename: "Audio filename",
   audioCleanup: "Backblaze original file cleanup",
   youtube: "YouTube video",
+  youtubeCleanup: "YouTube original video cleanup",
   youtubeMetadata: "YouTube details & schedule",
   youtubeThumbnail: "YouTube thumbnail",
   driveVideo: "Drive video",
@@ -332,7 +333,8 @@ function uploadControl(
   _accept: string,
 ) {
   const media = e.media[kind];
-  return `<div class="upload" data-drop-kind="${kind}" data-action="select-media" data-id="${kind}"><span class="upload-icon${kind === "thumbnail" && media ? " upload-thumbnail" : ""}"${kind === "thumbnail" && media ? ` data-thumbnail-id="${esc(e.id)}"` : ""}>${icon(kind === "thumbnail" ? "image" : kind)}</span><div class="upload-text"><strong>${title}</strong><small>${media ? `${esc(media.name)} · ${Number(media.size).toLocaleString()} bytes` : help}</small></div><button class="file-button" data-action="select-media" data-id="${kind}">${media ? "Select / replace" : "Choose file"}</button><small class="drop-hint">Drop a file here</small></div>`;
+  const notice = kind === "video" ? e.remote.youtube?.youtubeNotice : null;
+  return `<div class="upload" data-drop-kind="${kind}" data-action="select-media" data-id="${kind}"><span class="upload-icon${kind === "thumbnail" && media ? " upload-thumbnail" : ""}"${kind === "thumbnail" && media ? ` data-thumbnail-id="${esc(e.id)}"` : ""}>${icon(kind === "thumbnail" ? "image" : kind)}</span><div class="upload-text"><strong>${title}</strong><small>${media ? `${esc(media.name)} · ${Number(media.size).toLocaleString()} bytes` : help}</small></div><button class="file-button" data-action="select-media" data-id="${kind}">${media ? "Select / replace" : "Choose file"}</button><small class="drop-hint">Drop a file here${kind === "video" && e.remote.youtube ? " · Replacing uploads a new YouTube video and deletes the old one only if it is still scheduled, after verification. Public and unscheduled videos are kept. The URL changes." : ""}</small>${notice ? `<small role="status">${esc(notice)}</small>` : ""}</div>`;
 }
 function squarespacePlan(e: EpisodeView) {
   const p = e.squarespace;
