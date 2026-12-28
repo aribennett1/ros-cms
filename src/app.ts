@@ -67,6 +67,49 @@ const state: {
   saved: true,
 };
 let SERIES: Settings["series"];
+const durationKeys = new Map<string, string>();
+const durations = new Map<string, number>();
+function durationLabel(id: string) {
+  const duration = durations.get(id);
+  if (duration === undefined) return "Length unavailable";
+  const total = Math.round(duration);
+  const seconds = String(total % 60).padStart(2, "0");
+  const minutes = Math.floor(total / 60) % 60;
+  const hours = Math.floor(total / 3600);
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}`
+    : `${minutes}:${seconds}`;
+}
+function loadDurations() {
+  for (const id of durationKeys.keys()) {
+    if (!state.episodes.some((e) => e.id === id)) {
+      durationKeys.delete(id);
+      durations.delete(id);
+    }
+  }
+  for (const e of state.episodes) {
+    const key = JSON.stringify([e.media.audio, e.media.video]);
+    if (durationKeys.get(e.id) === key) continue;
+    durationKeys.set(e.id, key);
+    durations.delete(e.id);
+    if (!e.media.audio && !e.media.video) continue;
+    void invoke<number | null>("episode_duration", { id: e.id })
+      .then((seconds) => {
+        if (durationKeys.get(e.id) !== key) return;
+        if (seconds !== null && Number.isFinite(seconds) && seconds > 0)
+          durations.set(e.id, seconds);
+        for (const slot of root.querySelectorAll<HTMLElement>(
+          "[data-duration-id]",
+        )) {
+          if (slot.dataset.durationId === e.id)
+            slot.textContent = durationLabel(e.id);
+        }
+      })
+      .catch(() => {
+        /* Keep the unavailable label if probing fails. */
+      });
+  }
+}
 const thumbnailUrls = new Map<string, string>();
 const thumbnailKeys = new Map<string, string>();
 function loadThumbnails() {
@@ -300,7 +343,7 @@ function dashboard() {
 function episodeRows(episodes) {
   if (!episodes.length)
     return `<div class="empty"><div class="empty-icon">${icon("audio")}</div><h2>${state.episodes.length ? "No matching episodes" : "Every episode starts here"}</h2><p>${state.episodes.length ? "Try another series or search term." : "Start with an idea. Add your title, schedule, and media whenever they’re ready."}</p>${state.episodes.length ? "" : '<button class="primary" data-action="new">+ Create your first episode</button>'}</div>`;
-  return `<div class="table-wrap"><table><thead><tr><th>EPISODE</th><th>SERIES</th><th>PUBLICATION</th><th>SYNC STATUS</th><th>TORAH ANYTIME</th><th><span class="sr-only">Open</span></th></tr></thead><tbody>${episodes.map((e) => `<tr><td><div class="episode-cell"><div class="thumb" data-thumbnail-id="${esc(e.id)}">${icon(e.series === "qa" ? "video" : "audio")}</div><div><button class="episode-link" data-action="open" data-id="${esc(e.id)}">${esc(e.title || "Untitled episode")}</button><div class="meta">${e.series === "main" ? `Episode ${esc(e.number)} · ` : ""}Edited ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(e.updatedAt))}</div></div></div></td><td><span class="series-pill" style="--dot:${SERIES[e.series].color}">${esc(SERIES[e.series].short)}</span></td><td>${formatDate(e)}</td><td>${badge(episodeStatus(e))}</td><td>${badge(e.submitted ? "Submitted" : "Not submitted")}</td><td><button aria-label="Open ${esc(e.title || "untitled episode")}" data-action="open" data-id="${esc(e.id)}" style="border:0;padding:5px">${icon("arrow")}</button></td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>EPISODE</th><th>SERIES</th><th>PUBLICATION</th><th>SYNC STATUS</th><th>TORAH ANYTIME</th><th><span class="sr-only">Open</span></th></tr></thead><tbody>${episodes.map((e) => `<tr><td><div class="episode-cell"><div class="thumb" data-thumbnail-id="${esc(e.id)}">${icon(e.series === "qa" ? "video" : "audio")}</div><div><button class="episode-link" data-action="open" data-id="${esc(e.id)}">${esc(e.title || "Untitled episode")}</button><div class="meta">${e.series === "main" ? `Episode ${esc(e.number)} · ` : ""}<span data-duration-id="${esc(e.id)}">${durationLabel(e.id)}</span> · Edited ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(new Date(e.updatedAt))}</div></div></div></td><td><span class="series-pill" style="--dot:${SERIES[e.series].color}">${esc(SERIES[e.series].short)}</span></td><td>${formatDate(e)}</td><td>${badge(episodeStatus(e))}</td><td>${badge(e.submitted ? "Submitted" : "Not submitted")}</td><td><button aria-label="Open ${esc(e.title || "untitled episode")}" data-action="open" data-id="${esc(e.id)}" style="border:0;padding:5px">${icon("arrow")}</button></td></tr>`).join("")}</tbody></table></div>`;
 }
 function input(label, name, value, type = "text", extra = "") {
   return `<label class="field ${extra}"><span>${label}</span><input data-field="${name}" type="${type}" value="${esc(value)}" ${type === "number" ? 'min="1" step="1"' : ""}></label>`;
@@ -627,6 +670,7 @@ function modal() {
 }
 function render() {
   loadThumbnails();
+  loadDurations();
   root.innerHTML = shell(
     state.screen === "editor"
       ? editor()

@@ -31,6 +31,20 @@ fn list_episodes(state: State<'_, Arc<AppState>>) -> Result<Vec<EpisodeView>> {
     Ok(state.db.list()?.into_iter().map(|e| view(e, &s)).collect())
 }
 #[tauri::command]
+async fn episode_duration(state: State<'_, Arc<AppState>>, id: String) -> Result<Option<f64>> {
+    let episode = state.db.get(&id)?;
+    for kind in ["audio", "video"] {
+        if let Some(media) = episode.media.get(kind) {
+            if let Ok(seconds) =
+                local_media::media_duration(std::path::Path::new(&media.path)).await
+            {
+                return Ok(Some(seconds));
+            }
+        }
+    }
+    Ok(None)
+}
+#[tauri::command]
 async fn thumbnail_preview(state: State<'_, Arc<AppState>>, id: String) -> Result<String> {
     use base64::Engine;
     let episode = state.db.get(&id)?;
@@ -733,6 +747,7 @@ pub fn run() {
             update_episode,
             select_media,
             thumbnail_preview,
+            episode_duration,
             check_remote_status,
             credential_status,
             credential_storage_status,

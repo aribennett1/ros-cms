@@ -1,6 +1,46 @@
 use crate::domain::{Episode, Result};
 use std::{collections::HashSet, io::ErrorKind, path::Path};
 
+pub async fn media_duration(source: &Path) -> Result<f64> {
+    let mut command = tokio::process::Command::new("ffprobe");
+    for binary in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"] {
+        if Path::new(binary).is_file() {
+            command = tokio::process::Command::new(binary);
+            break;
+        }
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        command
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(source)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Reading media duration timed out")?
+    .map_err(|_| "Cannot run ffprobe to read media duration")?;
+    if !output.status.success() {
+        return Err("Cannot read media duration".into());
+    }
+    let seconds = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Invalid media duration")?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err("Invalid media duration".into());
+    }
+    Ok(seconds)
+}
+
 pub async fn convert_thumbnail(source: &Path, directory: &Path) -> Result<std::path::PathBuf> {
     tokio::fs::create_dir_all(directory)
         .await
@@ -100,6 +140,31 @@ fn trash_media_with(
 mod tests {
     use super::*;
     use crate::domain::Media;
+
+    #[tokio::test]
+    async fn reads_duration_and_rejects_invalid_media() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("audio with spaces.wav");
+        let data_size = 16000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.resize(44 + data_size as usize, 0);
+        std::fs::write(&source, wav).unwrap();
+        assert!((media_duration(&source).await.unwrap() - 1.0).abs() < 0.01);
+        std::fs::write(&source, b"invalid").unwrap();
+        assert!(media_duration(&source).await.is_err());
+    }
 
     #[tokio::test]
     async fn oversized_thumbnail_becomes_a_separate_jpeg() {

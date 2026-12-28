@@ -65,6 +65,7 @@ async function fixture(
           revision: 0,
           media: withThumbnail
             ? {
+                audio: { name: "fixture.mp3", path: "/fixture.mp3", size: 100 },
                 thumbnail: {
                   name: "fixture.png",
                   path: "/fixture.png",
@@ -153,6 +154,7 @@ async function fixture(
             if (command === "plugin:event|listen") return callbackId;
             if (command === "get_settings") return structuredClone(settings);
             if (command === "list_episodes") return structuredClone(episodes);
+            if (command === "episode_duration") return 3723;
             if (command === "thumbnail_preview")
               return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=";
             if (command === "credential_storage_status") return { ...storage };
@@ -486,4 +488,28 @@ test("episode thumbnails survive searching and clearing results", async ({
   expect(
     calls.filter((call) => call.command === "thumbnail_preview"),
   ).toHaveLength(1);
+});
+
+test("episode lengths survive filtering and missing media shows an unavailable label", async ({
+  page,
+}) => {
+  await fixture(page, true, false, false, true);
+  const duration = page.locator('[data-duration-id="local-episode"]');
+  await expect(duration).toHaveText("1:02:03");
+  const search = page.getByRole("searchbox", { name: "Search episodes" });
+  await search.fill("no matching title");
+  await expect(duration).toHaveCount(0);
+  await search.fill("");
+  await expect(duration).toHaveText("1:02:03");
+  const calls = await page.evaluate(() => window["__workspaceCalls"]);
+  expect(
+    calls.filter((call) => call.command === "episode_duration"),
+  ).toHaveLength(1);
+});
+
+test("episodes without media show length unavailable", async ({ page }) => {
+  await fixture(page, true, false);
+  await expect(page.locator('[data-duration-id="local-episode"]')).toHaveText(
+    "Length unavailable",
+  );
 });
