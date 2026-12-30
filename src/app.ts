@@ -1,3 +1,4 @@
+import appIconUrl from "../icon.png";
 import parshaAliases from "./data/parsha-aliases.json";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -248,7 +249,7 @@ function formatDate(e: EpisodeView) {
   }
 }
 function shell(content) {
-  return `<div class="shell" ${vaultPromptOpen ? 'inert aria-hidden="true"' : ""}><aside class="sidebar"><div class="brand"><div class="brand-mark">O</div><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
+  return `<div class="shell" ${vaultPromptOpen ? 'inert aria-hidden="true"' : ""}><aside class="sidebar"><div class="brand"><img class="brand-mark" src="${appIconUrl}" alt="" /><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
     SERIES,
   )
     .map(

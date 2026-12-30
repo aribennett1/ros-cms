@@ -79,14 +79,10 @@ button:disabled {
 }
 .brand-mark {
   width: 36px;
-  height: 39px;
-  background: var(--green);
+  height: 36px;
   border-radius: 7px;
-  color: #fff;
-  display: grid;
-  place-items: center;
-  font-family: Lora, Georgia, serif;
-  font-size: 27px;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 .brand strong {
   font-family: Lora, Georgia, serif;
