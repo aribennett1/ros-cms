@@ -64,6 +64,15 @@ async function fixture(page) {
           if (command === "credential_storage_status")
             return { encryptedFile: true, locked: false };
           if (command === "list_episodes") return [];
+          if (command === "list_shorts")
+            return {
+              items: [],
+              lastChecked: null,
+              lastError: null,
+              syncing: false,
+              progress: null,
+              directory: "~/Downloads/ROS Shorts/",
+            };
           if (command === "get_settings")
             return JSON.parse(JSON.stringify(settings));
           if (command === "credential_status")

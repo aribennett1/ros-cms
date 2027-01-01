@@ -152,6 +152,15 @@ async function fixture(
           invoke: async (command, args) => {
             calls.push({ command, args });
             if (command === "plugin:event|listen") return callbackId;
+            if (command === "list_shorts")
+              return {
+                items: [],
+                lastChecked: null,
+                lastError: null,
+                syncing: false,
+                progress: null,
+                directory: "~/Downloads/ROS Shorts/",
+              };
             if (command === "get_settings") return structuredClone(settings);
             if (command === "list_episodes") return structuredClone(episodes);
             if (command === "episode_duration") return 3723;
@@ -254,7 +263,9 @@ test("episode removal reviews permanent Drive cleanup before calling the backend
   page,
 }) => {
   await fixture(page, false);
-  await page.getByText("Local fixture", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Local fixture (Ep. 1)", exact: true })
+    .click();
   await page.getByRole("button", { name: "Remove from this Mac…" }).click();
   await expect(
     page.getByText(/This permanently deletes the staged video and thumbnail/),
@@ -303,15 +314,22 @@ test("vault creation does not request OS credential access", async ({
   expect(call.args).toEqual({ password: "fixture master password" });
 });
 
-test("Squarespace scheduling requires an explicit click, prevents double-clicks, and confirms success after readback", async ({
+test("Squarespace scheduling stays automatic and the editor exposes its read-only inspection", async ({
   page,
 }) => {
   await fixture(page, false);
-  await page.getByText("Local fixture", { exact: true }).click();
-  const save = page.getByRole("button", {
-    name: "Schedule main episode on Squarespace",
-  });
-  await expect(save).toBeEnabled();
+  await page
+    .getByRole("button", { name: "Local fixture (Ep. 1)", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Schedule main episode on Squarespace" }),
+  ).toHaveCount(0);
+  await expect(page.locator("#squarespace-plan")).toContainText(
+    "Once ready, this automatically duplicates an existing post",
+  );
+  await expect(
+    page.getByRole("button", { name: "Inspect current Squarespace template" }),
+  ).toBeEnabled();
   expect(
     await page.evaluate(
       () =>
@@ -320,28 +338,15 @@ test("Squarespace scheduling requires an explicit click, prevents double-clicks,
         ).length,
     ),
   ).toBe(0);
-  await expect(page.locator("#squarespace-plan")).toContainText(
-    "schedules publication at the selected date and time",
-  );
-  await save.click();
-  await expect(save).toBeDisabled();
-  expect(
-    await page.evaluate(
-      () =>
-        window["__workspaceCalls"].filter(
-          (c) => c.command === "save_squarespace_draft",
-        ).length,
-    ),
-  ).toBe(1);
-  await page.evaluate(() => window["__finishDraft"]());
-  await expect(page.locator("#operations")).toContainText("Scheduled");
 });
 
 test("Torah Anytime topic changes clear stale subtopics and can return to series defaults", async ({
   page,
 }) => {
   await fixture(page, false);
-  await page.getByText("Local fixture", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Local fixture (Ep. 1)", exact: true })
+    .click();
   const topic = page.getByLabel("Torah Anytime topic", { exact: true });
   const subtopic = page.getByLabel("Torah Anytime subtopic", { exact: true });
   await expect(subtopic).toBeDisabled();
@@ -439,7 +444,9 @@ test("Squarespace retry repairs verification before resuming the saved operation
 }) => {
   await fixture(page, false, false, true);
   await page.evaluate(() => window["__requireSquarespaceConnection"]());
-  await page.getByText("Local fixture", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Local fixture (Ep. 1)", exact: true })
+    .click();
   const retry = page.getByRole("button", {
     name: "Verify connection & retry",
     exact: true,

@@ -1,4 +1,5 @@
 pub mod backblaze;
+pub mod downloadall;
 pub mod google;
 pub mod readback;
 pub mod squarespace;
@@ -6,6 +7,7 @@ mod squarespace_browser;
 mod squarespace_content;
 pub mod squarespace_plan;
 pub mod torah_anytime;
+pub mod torah_shorts;
 pub mod torah_workflow;
 use crate::jobs::Failure;
 pub async fn response(

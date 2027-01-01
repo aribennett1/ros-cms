@@ -6,6 +6,7 @@ mod integrations;
 mod jobs;
 mod local_media;
 mod review_resume;
+mod shorts;
 mod storage;
 mod sync;
 mod torah_topics;
@@ -20,6 +21,9 @@ pub struct AppState {
     db: Database,
     http: reqwest::Client,
     handle: tauri::AppHandle,
+    shorts_wake: tokio::sync::Notify,
+    shorts_polling: std::sync::atomic::AtomicBool,
+    shorts_badge_count: std::sync::atomic::AtomicI64,
     google_lock: tokio::sync::Mutex<()>,
     torah: integrations::torah_anytime::TorahAnytime,
     squarespace: integrations::squarespace::Squarespace,
@@ -731,14 +735,21 @@ pub fn run() {
                 ),
                 http,
                 handle: app.handle().clone(),
+                shorts_wake: tokio::sync::Notify::new(),
+                shorts_polling: std::sync::atomic::AtomicBool::new(false),
+                shorts_badge_count: std::sync::atomic::AtomicI64::new(-1),
                 google_lock: tokio::sync::Mutex::new(()),
                 cancelled: tokio::sync::Mutex::new(HashSet::new()),
             });
             app.manage(state.clone());
-            tauri::async_runtime::spawn(sync::worker(state));
+            tauri::async_runtime::spawn(sync::worker(state.clone()));
+            tauri::async_runtime::spawn(shorts::worker(state));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            shorts::list_shorts,
+            shorts::sync_shorts,
+            shorts::update_short,
             list_episodes,
             remove_episode_local,
             get_settings,

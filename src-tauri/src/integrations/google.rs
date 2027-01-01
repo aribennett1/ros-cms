@@ -1707,3 +1707,428 @@ async fn cleanup_youtube_video(
     super::response(Ok(response)).await?;
     Ok("deleted")
 }
+
+/// Missing/default rotation represents an unrotated stream. Explicit unknown
+/// rotations remain unclassifiable and are retained for a later metadata retry.
+fn stream_rotation(stream: &Value) -> Option<&str> {
+    match &stream["rotation"] {
+        Value::Null => Some("none"),
+        Value::String(rotation) => match rotation.as_str() {
+            "" | "none" => Some("none"),
+            "clockwise" | "counterClockwise" | "upsideDown" => Some(rotation.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+pub(crate) fn vertical_dimensions(stream: &Value) -> Option<(u32, u32)> {
+    let mut width = u32::try_from(stream["widthPixels"].as_u64()?).ok()?;
+    let mut height = u32::try_from(stream["heightPixels"].as_u64()?).ok()?;
+    match stream_rotation(stream)? {
+        "clockwise" | "counterClockwise" => std::mem::swap(&mut width, &mut height),
+        _ => {}
+    }
+    (width > 0 && height > width).then_some((width, height))
+}
+fn recent_public_short(
+    v: &Value,
+    since: chrono::DateTime<Utc>,
+    until: chrono::DateTime<Utc>,
+) -> bool {
+    v["status"]["privacyStatus"] == "public"
+        && v["snippet"]["publishedAt"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|date| date >= since && date <= until)
+}
+fn classify_short(
+    v: &Value,
+    channel: &str,
+    since: chrono::DateTime<Utc>,
+    until: chrono::DateTime<Utc>,
+) -> Result<Option<crate::shorts::Short>> {
+    if !recent_public_short(v, since, until) {
+        return Ok(None);
+    }
+    require_video_channel(v, channel).map_err(|e| e.message)?;
+    let id = v["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("YouTube video has no identifier")?;
+    let stream = v["fileDetails"]["videoStreams"]
+        .as_array()
+        .and_then(|v| v.first())
+        .ok_or_else(|| {
+            format!("YouTube video {id}: original video stream metadata is unavailable.")
+        })?;
+    if stream["widthPixels"]
+        .as_u64()
+        .is_none_or(|n| n == 0 || n > u32::MAX as u64)
+        || stream["heightPixels"]
+            .as_u64()
+            .is_none_or(|n| n == 0 || n > u32::MAX as u64)
+    {
+        return Err(format!("YouTube video {id}: original width/height is missing or invalid (width={}, height={}).", stream["widthPixels"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "missing".into()), stream["heightPixels"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "missing".into())));
+    }
+    if stream_rotation(stream).is_none() {
+        return Err(format!("YouTube video {id}: rotation is unsupported; see video_classified in sync diagnostics."));
+    }
+    Ok(
+        vertical_dimensions(stream).map(|(width, height)| crate::shorts::Short {
+            id: id.into(),
+            title: v["snippet"]["title"]
+                .as_str()
+                .unwrap_or("Untitled Short")
+                .into(),
+            published_at: v["snippet"]["publishedAt"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            width,
+            height,
+            status: "pending".into(),
+            ..Default::default()
+        }),
+    )
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShortsDiscovery {
+    pub pages_scanned: usize,
+    pub uploads_seen: usize,
+    pub candidates: usize,
+    pub vertical: usize,
+    pub excluded: usize,
+    pub deferred: usize,
+    pub already_known: usize,
+    #[serde(skip)]
+    pub first_error: Option<String>,
+}
+/// Only selected scalar metadata is logged. No provider bodies, tokens, URLs,
+/// thumbnail maps, descriptions, or original filenames enter diagnostics.
+fn short_metadata_diagnostic(video: &Value) -> Value {
+    let stream = &video["fileDetails"]["videoStreams"][0];
+    json!({"publishedAt":video["snippet"]["publishedAt"].as_str(),
+        "privacyStatus":video["status"]["privacyStatus"].as_str(),
+        "fileDetailsPresent":video["fileDetails"].is_object(),
+        "videoStreamCount":video["fileDetails"]["videoStreams"].as_array().map(Vec::len),
+        "width":stream["widthPixels"].as_u64(),"height":stream["heightPixels"].as_u64(),
+        "rotation":stream["rotation"].as_str(),"effectiveRotation":stream_rotation(stream),
+        "rotationDefaulted":stream["rotation"].is_null() || stream["rotation"] == "",
+        "aspectRatio":stream["aspectRatio"].as_f64(),
+        "processingStatus":video["processingDetails"]["processingStatus"].as_str(),
+        "fileDetailsAvailability":video["processingDetails"]["fileDetailsAvailability"].as_str()})
+}
+fn collect_short_batch(
+    db: &crate::storage::Database,
+    videos: &[Value],
+    channel: &str,
+    since: chrono::DateTime<Utc>,
+    until: chrono::DateTime<Utc>,
+    known: &mut std::collections::HashSet<String>,
+    report: &mut ShortsDiscovery,
+) -> Result<()> {
+    for video in videos {
+        let id = video["id"].as_str();
+        let mut details = short_metadata_diagnostic(video);
+        match classify_short(video, channel, since, until) {
+            Ok(Some(short)) => {
+                if known.insert(short.id.clone()) {
+                    db.save_short(&short, true)?;
+                    report.vertical += 1;
+                    details["decision"] = json!("vertical");
+                } else {
+                    report.already_known += 1;
+                    details["decision"] = json!("already_discovered");
+                }
+            }
+            Ok(None) => {
+                report.excluded += 1;
+                details["decision"] = json!(if !recent_public_short(video, since, until) {
+                    "not_public_or_outside_window"
+                } else {
+                    "horizontal_or_square"
+                });
+            }
+            Err(error) => {
+                report.deferred += 1;
+                if report.first_error.is_none() {
+                    report.first_error = Some(error.clone());
+                }
+                details["decision"] = json!("metadata_deferred");
+                details["error"] = json!(error);
+            }
+        }
+        db.record_shorts(id, "video_classified", details);
+    }
+    Ok(())
+}
+async fn shorts_get(
+    state: &AppState,
+    access: &str,
+    resource: &str,
+    query: &[(&str, &str)],
+) -> Result<Value> {
+    if !auth::ready() {
+        return Err("Unlock the credential vault to discover Shorts".into());
+    }
+    let started = tokio::time::Instant::now();
+    state.db.record_shorts(None, "youtube_request_started", json!({"resource":resource,"part":query.iter().find(|(key,_)| *key == "part").map(|(_,value)| *value)}));
+    let response = state
+        .http
+        .get(format!("https://www.googleapis.com/youtube/v3/{resource}"))
+        .bearer_auth(access)
+        .query(query)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await;
+    let status = response.as_ref().ok().map(|r| r.status().as_u16());
+    let result: Result<Value> = async {
+        super::response(response)
+            .await
+            .map_err(|e| e.message)?
+            .json()
+            .await
+            .map_err(|_| "Invalid YouTube discovery response".into())
+    }
+    .await;
+    state.db.record_shorts(None, "youtube_request_finished", json!({"resource":resource,"httpStatus":status,"durationMs":started.elapsed().as_millis() as u64,"success":result.is_ok(),"items":result.as_ref().ok().and_then(|v| v["items"].as_array()).map(Vec::len),"error":result.as_ref().err()}));
+    result
+}
+pub(crate) async fn discover_shorts(
+    state: &AppState,
+    since: chrono::DateTime<Utc>,
+    until: chrono::DateTime<Utc>,
+) -> Result<ShortsDiscovery> {
+    let (access, channel) = youtube_access(state).await.map_err(|e| e.message)?;
+    state.db.record_shorts(
+        None,
+        "youtube_channel_verified",
+        json!({"channelId":channel}),
+    );
+    let channels = shorts_get(
+        state,
+        &access,
+        "channels",
+        &[("part", "contentDetails"), ("id", &channel)],
+    )
+    .await?;
+    let uploads = channels["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        .as_str()
+        .ok_or("YouTube uploads playlist unavailable")?;
+    let mut page = String::new();
+    let mut report = ShortsDiscovery::default();
+    let mut known: std::collections::HashSet<String> =
+        state.db.shorts()?.into_iter().map(|s| s.id).collect();
+    loop {
+        let playlist = shorts_get(
+            state,
+            &access,
+            "playlistItems",
+            &[
+                ("part", "contentDetails"),
+                ("playlistId", uploads),
+                ("maxResults", "50"),
+                ("pageToken", &page),
+            ],
+        )
+        .await?;
+        let entries = playlist["items"]
+            .as_array()
+            .ok_or("YouTube playlist items missing")?;
+        report.pages_scanned += 1;
+        report.uploads_seen += entries.len();
+        let ids = entries
+            .iter()
+            .filter(|v| {
+                v["contentDetails"]["videoPublishedAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_none_or(|date| date >= since && date <= until)
+            })
+            .filter_map(|v| v["contentDetails"]["videoId"].as_str())
+            .filter(|id| {
+                if known.contains(*id) {
+                    report.already_known += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>();
+        report.candidates += ids.len();
+        // Scan every playlist page: old private uploads can become public away
+        // from page one. Filter by the video's publication time, not playlist-add time.
+        if !ids.is_empty() {
+            let ids = ids.join(",");
+            let details = shorts_get(
+                state,
+                &access,
+                "videos",
+                &[
+                    ("part", "snippet,status,fileDetails,processingDetails"),
+                    ("id", &ids),
+                ],
+            )
+            .await?;
+            collect_short_batch(
+                &state.db,
+                details["items"]
+                    .as_array()
+                    .ok_or("YouTube video details missing")?,
+                &channel,
+                since,
+                until,
+                &mut known,
+                &mut report,
+            )?;
+        }
+        // Persist each healthy record as it is found; a later metadata/network
+        // failure cannot discard other Shorts or advance past unresolved items.
+        state.db.set_shorts_meta(
+            "summary",
+            &serde_json::to_string(&report).map_err(|_| "Cannot save Shorts discovery summary")?,
+        )?;
+        state.db.set_shorts_meta(
+            "progress",
+            &format!(
+                "Checked {} uploads across {} page(s); found {} new vertical video(s).",
+                report.uploads_seen, report.pages_scanned, report.vertical
+            ),
+        )?;
+        state.db.record_shorts(
+            None,
+            "discovery_page",
+            serde_json::to_value(&report).unwrap_or_default(),
+        );
+        let _ = state.handle.emit("shorts-changed", ());
+        match playlist["nextPageToken"].as_str() {
+            Some(token) => page = token.into(),
+            None => break,
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod shorts_discovery_tests {
+    use super::*;
+    #[test]
+    fn classifies_effective_dimensions_in_all_rotations_without_duration_rules() {
+        for (width, height, rotation, expected) in [
+            (720, 1280, "none", Some((720, 1280))),
+            (720, 1280, "upsideDown", Some((720, 1280))),
+            (1920, 1080, "clockwise", Some((1080, 1920))),
+            (1920, 1080, "counterClockwise", Some((1080, 1920))),
+            (720, 1280, "clockwise", None),
+            (1280, 720, "none", None),
+            (720, 720, "none", None),
+            (0, 720, "none", None),
+            (720, 1280, "other", None),
+        ] {
+            assert_eq!(
+                vertical_dimensions(
+                    &json!({"widthPixels":width,"heightPixels":height,"rotation":rotation})
+                ),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn omitted_rotation_is_not_a_batch_stopping_error() {
+        assert_eq!(
+            vertical_dimensions(&json!({"widthPixels":720,"heightPixels":1280})),
+            Some((720, 1280))
+        );
+        assert_eq!(
+            vertical_dimensions(&json!({"widthPixels":1280,"heightPixels":720,"rotation":""})),
+            None
+        );
+        assert_eq!(
+            vertical_dimensions(&json!({"widthPixels":720,"heightPixels":1280,"rotation":"other"})),
+            None
+        );
+    }
+    #[test]
+    fn malformed_metadata_does_not_discard_healthy_shorts_and_logs_the_exact_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(&dir.path().join("test.sqlite")).unwrap();
+        let now = Utc::now();
+        let since = now - chrono::Duration::days(7);
+        let valid = json!({"id":"good","snippet":{"channelId":"owner","title":"Vertical","publishedAt":now.to_rfc3339(),"description":"private-description-sentinel","thumbnails":{"maxres":{"url":"private-thumbnail-url-sentinel"}}},"status":{"privacyStatus":"public"},"fileDetails":{"fileName":"private-source-name-sentinel","videoStreams":[{"widthPixels":720,"heightPixels":1280}]}});
+        let mut invalid = valid.clone();
+        invalid["id"] = json!("bad");
+        invalid["fileDetails"]["videoStreams"][0]["widthPixels"] = Value::Null;
+        let mut report = ShortsDiscovery::default();
+        let mut known = std::collections::HashSet::new();
+        collect_short_batch(
+            &db,
+            &[invalid, valid.clone()],
+            "owner",
+            since,
+            now,
+            &mut known,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.vertical, 1);
+        assert_eq!(report.deferred, 1);
+        assert!(report.first_error.as_ref().unwrap().contains("video bad"));
+        assert_eq!(db.shorts().unwrap().len(), 1);
+        collect_short_batch(&db, &[valid], "owner", since, now, &mut known, &mut report).unwrap();
+        assert_eq!(db.shorts().unwrap().len(), 1);
+        let export = db.sync_diagnostics().unwrap();
+        assert_eq!(
+            export["events"][0]["details"]["status"]["decision"],
+            "metadata_deferred"
+        );
+        assert!(export["events"][0]["details"]["status"]["width"].is_null());
+        assert_eq!(
+            export["events"][1]["details"]["status"]["effectiveRotation"],
+            "none"
+        );
+        for secret in [
+            "private-description-sentinel",
+            "private-thumbnail-url-sentinel",
+            "private-source-name-sentinel",
+        ] {
+            assert!(!export.to_string().contains(secret));
+        }
+    }
+    #[test]
+    fn discovery_filters_publication_time_privacy_and_owner_and_requires_metadata() {
+        let until = chrono::DateTime::parse_from_rfc3339("2026-12-31T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let since = until - chrono::Duration::days(7);
+        let original = json!({"id":"video-id", "snippet":{"channelId":"owner","title":"No hashtag required","publishedAt":until.to_rfc3339()},"status":{"privacyStatus":"public"},"fileDetails":{"videoStreams":[{"widthPixels":720,"heightPixels":1280,"rotation":"none"}]},"contentDetails":{"duration":"PT2H"}});
+        let short = classify_short(&original, "owner", since, until)
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.id, "video-id");
+        assert_eq!(short.status, "pending");
+        for (privacy, date) in [
+            ("private", until),
+            ("unlisted", until),
+            ("public", since - chrono::Duration::seconds(1)),
+            ("public", until + chrono::Duration::seconds(1)),
+        ] {
+            let mut v = original.clone();
+            v["status"]["privacyStatus"] = json!(privacy);
+            v["snippet"]["publishedAt"] = json!(date.to_rfc3339());
+            assert!(classify_short(&v, "owner", since, until).unwrap().is_none());
+        }
+        assert!(classify_short(&original, "another-owner", since, until).is_err());
+        let mut missing = original.clone();
+        missing["fileDetails"] = Value::Null;
+        assert!(classify_short(&missing, "owner", since, until).is_err());
+        // After extended downtime, the last successful poll is the lower bound.
+        let mut older = original;
+        older["snippet"]["publishedAt"] = json!((until - chrono::Duration::days(25)).to_rfc3339());
+        assert!(
+            classify_short(&older, "owner", until - chrono::Duration::days(30), until)
+                .unwrap()
+                .is_some()
+        );
+    }
+}

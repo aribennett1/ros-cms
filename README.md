@@ -78,3 +78,60 @@ The episode editor supports **Remove from this Mac…** to permanently delete th
 Full show notes/video descriptions and the short Squarespace sponsorship blurb are separate. Squarespace's duplication rules, collection IDs, preserved footer, preview, and read-only template inspector are documented in [docs/squarespace-workflow.md](docs/squarespace-workflow.md). Main-show duplication, block mapping, thumbnail replacement, and scheduled save/readback are implemented from the supplied HAR, behind an explicit **Schedule main episode on Squarespace** action. Live response handling still needs verification; Other-series writes remain unfinished.
 
 Torah Anytime now has linked topic/subtopic dropdowns for series defaults and per-episode overrides. The bundled TAT Scraper catalog supplies the IDs; the backend validates parent/child relationships and freezes the reviewed selection when submitting. See [setup.md](setup.md#4-torah-anytime--automatic-ingestion-and-explicit-submission).
+
+## Automatic Shorts
+
+The **Shorts** screen discovers public vertical videos from the connected Rabbi
+Orlofsky channel at startup and every 15 minutes while the app is running. The
+first check covers the previous seven days; later checks resume from the last
+successful discovery, including after extended downtime. YouTube owner access is
+required for original video dimensions and rotation metadata.
+
+Shorts download automatically at 720p into `~/Downloads/ROS Shorts/`, retaining
+DownloadAll's descriptive filename with a YouTube ID suffix to prevent name
+collisions. Transfers use hidden temporary files, verify the MP4 container before
+publication, and recover completed files after an interrupted database checkpoint.
+No thumbnails, transcoding, or additional media tools are needed for Shorts.
+
+After downloading, Shorts automatically import into the existing Torah Anytime
+**upload bucket**, using the saved Torah Anytime credentials and a fresh
+DownloadAll URL through the existing URL-fetch ingestion endpoint. Shorts never
+create a lecture, submit metadata, or call the publish endpoint. Upload IDs and
+request checkpoints are stored separately from episode jobs; retries reconcile
+accepted or uncertain requests before any new import. **Retry Torah Anytime
+upload** retries a failed ingestion without downloading the local MP4 again;
+**Recheck upload** only reconciles an uncertain prior request.
+
+Downloaded, unprocessed Shorts produce a red sidebar indicator and a native
+macOS Dock count, including while minimized or unfocused. Opening Shorts does not
+clear notifications. Use **Show in Finder**, **Retry download**, and **Mark
+processed** as needed; only manual acknowledgment clears the notification count.
+The credential vault must be unlocked for discovery, downloads, and ingestion.
+Quitting the app stops background work; minimizing it allows work to continue.
+
+The DownloadAll resolver and complete MP4 transfer were live-verified with the
+user-provided Short on December 31, 2026. Torah Anytime's acceptance of DownloadAll
+tunnel URLs still needs live verification with an unlocked account; mocked tests
+cover import completion, restart recovery, and duplicate prevention. Native Dock
+appearance while minimized also requires a running desktop-app check.
+
+Run `cargo test --manifest-path src-tauri/Cargo.toml live_downloadall_transfer -- --ignored --nocapture`
+to repeat the network transfer smoke test. It downloads the user-provided example
+into a temporary directory and removes it after verification.
+
+Shorts diagnostics are included in **Settings → Export sync diagnostics** (format
+version 3). The export contains a `shorts` snapshot with poll boundaries, request
+and completion times, progress, counts, saved download/ingestion checkpoints, and
+errors. Events with `operation: "shorts"` trace manual sync requests, vault pauses,
+YouTube requests and playlist pages, each candidate's original dimensions and
+rotation, classification decisions, DownloadAll resolution and transfers, Torah
+Anytime ingestion, and notification updates. Credentials, signed media links,
+local file paths, descriptions, and raw provider responses are excluded from the
+Shorts diagnostics.
+
+An omitted/default stream rotation is interpreted as no rotation; explicit
+unsupported rotation or unavailable dimensions defer that video for another
+check. Healthy qualifying videos are saved immediately even if another candidate
+has incomplete metadata or a later request fails. The successful-poll checkpoint
+stays in place until unresolved metadata recovers, so retries cannot skip those
+videos. Already discovered IDs retain their download and ingestion checkpoints.

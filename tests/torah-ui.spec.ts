@@ -174,6 +174,15 @@ async function desktopFixture(page: Page, ready = true, thumbnail = false) {
               result =
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAscAAAAASUVORK5CYII=";
             else if (command === "list_episodes") result = [e];
+            else if (command === "list_shorts")
+              return {
+                items: [],
+                lastChecked: null,
+                lastError: null,
+                syncing: false,
+                progress: null,
+                directory: "~/Downloads/ROS Shorts/",
+              };
             else if (command === "get_settings") result = settings;
             else if (command === "update_episode") {
               Object.assign(e, args.patch);
@@ -206,7 +215,7 @@ async function desktopFixture(page: Page, ready = true, thumbnail = false) {
   );
   await page.goto("/");
   await page
-    .getByRole("button", { name: "Reviewed episode", exact: true })
+    .getByRole("button", { name: "Reviewed episode (Ep. 1)", exact: true })
     .click();
 }
 
@@ -418,7 +427,9 @@ test("remote status inspection does not authorize or retry a submission", async 
     page.getByRole("heading", { name: "Inspected episode", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "All episodes" }).click();
-  await page.getByText("Inspected episode", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Inspected episode (Ep. 1)", exact: true })
+    .click();
   await expect(
     page.getByText("Verification needed", { exact: true }),
   ).toBeVisible();

@@ -6,11 +6,28 @@ impl Database {
     /// Callers supply only selected status fields, never credentials, request URLs or raw bodies.
     /// Diagnostics must not interrupt an otherwise successful sync.
     pub fn record_sync(&self, job: &Job, event: &str, details: Value) {
+        self.record_diagnostic(
+            &job.episode_id,
+            &job.operation,
+            event,
+            json!({"jobId":job.id,"status":details}),
+        );
+    }
+
+    pub fn record_shorts(&self, short_id: Option<&str>, event: &str, details: Value) {
+        self.record_diagnostic(
+            "",
+            "shorts",
+            event,
+            json!({"shortId":short_id,"status":details}),
+        );
+    }
+
+    fn record_diagnostic(&self, episode_id: &str, operation: &str, event: &str, details: Value) {
         let Ok(c) = self.0.lock() else { return };
         let _ = c.execute(
             "INSERT INTO sync_diagnostics(recorded_at,episode_id,operation,event,details) VALUES(?1,?2,?3,?4,?5)",
-            params![chrono::Utc::now().to_rfc3339(), job.episode_id, job.operation, event,
-                json!({"jobId":job.id,"status":details}).to_string()],
+            params![chrono::Utc::now().to_rfc3339(), episode_id, operation, event, details.to_string()],
         );
         let _ = c.execute(
             "DELETE FROM sync_diagnostics WHERE id <= (SELECT MAX(id)-2000 FROM sync_diagnostics)",
@@ -74,8 +91,51 @@ impl Database {
             .collect();
             jobs.push(json!({"id":j.id,"episodeId":j.episode_id,"operation":j.operation,"state":j.state,"attempts":j.attempts,"nextAttempt":j.next_attempt,"initiating":j.initiating,"progress":j.progress,"message":j.message,"fingerprint":j.fingerprint,"checkpoint":checkpoint}));
         }
+        let mut short_query = c
+            .prepare("SELECT document FROM shorts ORDER BY published_at DESC")
+            .map_err(|_| "Cannot read diagnostic Shorts state")?;
+        let short_rows = short_query
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|_| "Cannot read diagnostic Shorts state")?;
+        let mut shorts = Vec::new();
+        for row in short_rows {
+            let raw = row.map_err(|_| "Cannot read diagnostic Shorts state")?;
+            // A damaged Shorts record must not prevent exporting episode diagnostics.
+            let short: crate::shorts::Short = match serde_json::from_str(&raw) {
+                Ok(short) => short,
+                Err(_) => {
+                    shorts.push(json!({"error":"Invalid Short record"}));
+                    continue;
+                }
+            };
+            shorts.push(json!({"id":short.id,"title":short.title,"publishedAt":short.published_at,
+                "width":short.width,"height":short.height,"status":short.status,
+                "hasLocalFileReference":short.local_path.is_some(),"downloadedAt":short.downloaded_at,
+                "processedAt":short.processed_at,"lastError":short.last_error,"ingestion":short.ingestion}));
+        }
+        let mut shorts_state = serde_json::Map::new();
+        for key in [
+            "initial_since",
+            "last_checked",
+            "last_requested",
+            "last_poll_started",
+            "last_poll_finished",
+            "poll_status",
+            "progress",
+            "summary",
+            "error",
+        ] {
+            use rusqlite::OptionalExtension;
+            let value: Option<String> = c
+                .query_row("SELECT value FROM shorts_state WHERE key=?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|_| "Cannot read diagnostic Shorts polling state")?;
+            shorts_state.insert(key.into(), value.map(Value::String).unwrap_or(Value::Null));
+        }
         Ok(
-            json!({"version":2,"appVersion":env!("CARGO_PKG_VERSION"),"buildRevision":option_env!("ROS_BUILD_REVISION").unwrap_or("local"),"exportedAt":chrono::Utc::now().to_rfc3339(),"events":events,"episodes":episodes,"jobs":jobs}),
+            json!({"version":3,"shorts":{"state":shorts_state,"records":shorts},"appVersion":env!("CARGO_PKG_VERSION"),"buildRevision":option_env!("ROS_BUILD_REVISION").unwrap_or("local"),"exportedAt":chrono::Utc::now().to_rfc3339(),"events":events,"episodes":episodes,"jobs":jobs}),
         )
     }
 }
@@ -99,7 +159,7 @@ mod tests {
         );
         db.save_job(&job).unwrap();
         let export = db.sync_diagnostics().unwrap();
-        assert_eq!(export["version"], 2);
+        assert_eq!(export["version"], 3);
         assert_eq!(export["jobs"][0]["checkpoint"]["uploadId"], "saved-upload");
         assert_eq!(export["episodes"][0]["id"], e.id);
         let text = export.to_string();
@@ -111,5 +171,62 @@ mod tests {
         ] {
             assert!(!text.contains(secret));
         }
+    }
+}
+
+#[cfg(test)]
+mod shorts_tests {
+    use super::*;
+    use crate::shorts::Short;
+    #[test]
+    fn exports_shorts_activity_and_polling_checkpoints_without_local_paths_or_source_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+        let short = Short {
+            id: "video-id".into(),
+            status: "downloaded".into(),
+            local_path: Some("/private-home-sentinel/short.mp4".into()),
+            ..Default::default()
+        };
+        db.save_short(&short, true).unwrap();
+        db.set_shorts_meta("initial_since", "2026-12-25T00:00:00Z")
+            .unwrap();
+        db.set_shorts_meta("error", "Video metadata unavailable")
+            .unwrap();
+        db.set_shorts_meta("downloadUrl", "signed-download-url-sentinel")
+            .unwrap();
+        db.record_shorts(None, "sync_requested", json!({"vaultReady":true}));
+        db.record_shorts(
+            Some(&short.id),
+            "video_classified",
+            json!({"width":720,"height":1280,"rotation":null,"effectiveRotation":"none"}),
+        );
+        let export = db.sync_diagnostics().unwrap();
+        assert_eq!(export["version"], 3);
+        assert_eq!(
+            export["shorts"]["state"]["error"],
+            "Video metadata unavailable"
+        );
+        assert_eq!(export["shorts"]["records"][0]["id"], short.id);
+        assert_eq!(export["events"][1]["operation"], "shorts");
+        assert_eq!(export["events"][1]["details"]["shortId"], short.id);
+        assert_eq!(export["events"][1]["details"]["status"]["height"], 1280);
+        for secret in ["private-home-sentinel", "signed-download-url-sentinel"] {
+            assert!(!export.to_string().contains(secret));
+        }
+    }
+    #[test]
+    fn damaged_short_does_not_block_diagnostic_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute("INSERT INTO shorts VALUES('broken','','broken-json')", [])
+            .unwrap();
+        let export = db.sync_diagnostics().unwrap();
+        assert_eq!(
+            export["shorts"]["records"][0]["error"],
+            "Invalid Short record"
+        );
     }
 }

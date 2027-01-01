@@ -88,7 +88,7 @@ fn path_id(value: &str) -> String {
     urlencoding::encode(value).into_owned()
 }
 // The live API encodes completion as 0/1; fixtures and some responses use booleans.
-fn upload_completed(upload: &Value) -> bool {
+pub(super) fn upload_completed(upload: &Value) -> bool {
     matches!(upload.get("upload_completed"), Some(Value::Bool(true)))
         || upload["upload_completed"].as_u64() == Some(1)
 }
@@ -219,6 +219,9 @@ async fn matching_upload(
     }
     Ok(matches.into_iter().next())
 }
+pub(super) fn ingestion_payload(name: &str, link: &str) -> Value {
+    json!({"name":name,"url":link,"uploader_version":"2.1.0","user_agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"})
+}
 pub async fn ingest(
     adapter: &TorahAnytime,
     db: &Database,
@@ -297,7 +300,7 @@ pub async fn ingest(
         if job.initiating {
             return Err(Failure::uncertain("An ingestion request may already exist. Review this episode's upload before restarting."));
         }
-        let payload = json!({"name":name,"url":link,"uploader_version":"2.1.0","user_agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"});
+        let payload = ingestion_payload(&name, &link);
         match write(adapter, db, job, "/uploads/url-fetch", &payload).await {
             Ok(response) => {
                 let http_status = response.status().as_u16();

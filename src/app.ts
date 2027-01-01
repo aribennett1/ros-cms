@@ -2,6 +2,7 @@ import appIconUrl from "../icon.png";
 import parshaAliases from "./data/parsha-aliases.json";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { ShortsView } from "./types/ShortsView";
 import type { EpisodeView } from "./types/EpisodeView";
 import type { Settings as RawSettings } from "./types/Settings";
 import type { Series } from "./types/Series";
@@ -67,6 +68,58 @@ const state: {
   modal: false,
   saved: true,
 };
+let shorts: ShortsView = {
+  items: [],
+  lastChecked: null,
+  lastError: null,
+  syncing: false,
+  progress: null,
+  directory: "~/Downloads/ROS Shorts/",
+};
+function shortsCount() {
+  return shorts.items.filter((s) => s.status === "downloaded" && !s.processedAt)
+    .length;
+}
+function shortsIndicator() {
+  const count = shortsCount();
+  return `<span data-shorts-count class="shorts-indicator" ${count ? "" : "hidden"} aria-label="${count} unprocessed Shorts">${count}</span>`;
+}
+async function refreshShorts() {
+  try {
+    shorts = await invoke<ShortsView>("list_shorts");
+  } catch (error) {
+    shorts = { ...shorts, lastError: String(error) };
+  }
+  if (state.screen === "shorts") render();
+  else
+    for (const indicator of root.querySelectorAll<HTMLElement>(
+      "[data-shorts-count]",
+    )) {
+      const count = shortsCount();
+      indicator.hidden = !count;
+      indicator.textContent = String(count);
+      indicator.setAttribute("aria-label", `${count} unprocessed Shorts`);
+    }
+}
+function ingestionLabel(status: string) {
+  return (
+    (
+      {
+        ingested: "In Torah Anytime upload bucket",
+        importing: "Importing to Torah Anytime…",
+        failed: "Torah Anytime upload failed",
+        review: "Torah Anytime upload needs review",
+      } as Record<string, string>
+    )[status] ?? "Torah Anytime upload pending"
+  );
+}
+function shortsScreen() {
+  return `<div class="eyebrow">Automatic downloads</div><div class="heading"><div><h1>Shorts</h1><p class="subtitle">Last checked ${shorts.lastChecked ? esc(new Date(shorts.lastChecked).toLocaleString()) : "never"}${shorts.syncing ? " · Syncing…" : ""}</p></div><button class="primary" data-action="sync-shorts" ${shorts.syncing ? "disabled" : ""}>Sync now</button></div>
+  ${shorts.lastError ? `<section class="card" role="alert">${esc(shorts.lastError)}</section>` : ""}
+  ${shorts.progress ? `<p id="shorts-progress" class="subtitle" role="status" aria-live="polite">${esc(shorts.progress)}</p>` : ""}
+  <p>${esc(shorts.directory)}</p>
+  ${shorts.items.length ? shorts.items.map((s) => `<section class="card short-card"><div><h2>${esc(s.title)}</h2><p>720p · MP4 · ${esc(s.status)}${s.processedAt ? " · Processed" : ""}</p><small>${esc(new Date(s.publishedAt).toLocaleString())}</small>${s.lastError ? `<p role="alert">${esc(s.lastError)}</p>` : ""}${s.status === "downloaded" ? `<p>${esc(ingestionLabel(s.ingestion.status))}</p>${s.ingestion.error ? `<p role="alert">${esc(s.ingestion.error)}</p>` : ""}` : ""}</div><div class="short-actions">${s.status === "downloaded" ? `<button data-action="reveal-short" data-id="${esc(s.id)}">Show in Finder</button>${["failed", "review"].includes(s.ingestion.status) ? `<button data-action="retry-ingestion" data-id="${esc(s.id)}">${s.ingestion.status === "review" ? "Recheck upload" : "Retry Torah Anytime upload"}</button>` : ""}${!s.processedAt ? `<button data-action="process-short" data-id="${esc(s.id)}">Mark processed</button>` : ""}` : s.status === "failed" ? `<button data-action="retry-short" data-id="${esc(s.id)}">Retry download</button>` : ""}</div></section>`).join("") : `<section class="card"><h2>${shorts.syncing ? "Checking YouTube uploads…" : shorts.lastError ? "Shorts sync needs attention" : "No Shorts discovered yet"}</h2><p>Public vertical videos are checked automatically every 15 minutes while the app is running, then downloaded and imported into the Torah Anytime upload bucket. Nothing is submitted. The first check covers the past seven days.</p></section>`}`;
+}
 let SERIES: Settings["series"];
 const durationKeys = new Map<string, string>();
 const durations = new Map<string, number>();
@@ -249,7 +302,7 @@ function formatDate(e: EpisodeView) {
   }
 }
 function shell(content) {
-  return `<div class="shell" ${vaultPromptOpen ? 'inert aria-hidden="true"' : ""}><aside class="sidebar"><div class="brand"><img class="brand-mark" src="${appIconUrl}" alt="" /><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${state.screen !== "settings" ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
+  return `<div class="shell" ${vaultPromptOpen ? 'inert aria-hidden="true"' : ""}><aside class="sidebar"><div class="brand"><img class="brand-mark" src="${appIconUrl}" alt="" /><div><strong>Orlofsky</strong><small>PUBLISHING STUDIO</small></div></div><nav><button class="navbutton ${["episodes", "editor"].includes(state.screen) ? "active" : ""}" data-action="episodes">${icon("grid")}Episodes<span class="count">${state.episodes.length}</span></button><button class="navbutton ${state.screen === "shorts" ? "active" : ""}" data-action="shorts">${icon("grid")}Shorts${shortsIndicator()}</button><button class="navbutton ${state.screen === "settings" ? "active" : ""}" data-action="settings">${icon("settings")}Settings</button></nav><div class="side-label">YOUR SERIES</div>${Object.entries(
     SERIES,
   )
     .map(
@@ -258,7 +311,7 @@ function shell(content) {
     )
     .join(
       "",
-    )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${credentialStorage.locked ? '<section class="card"><h2>Credential vault locked</h2><p>Background work is paused. Create or unlock your encrypted credential file in Settings.</p><button data-action="open-vault-prompt">Unlock credentials</button></section>' : ""}${content}</div></main></div>${vaultPromptOpen ? vaultDialog() : state.modal ? modal() : ""}`;
+    )}<div class="side-bottom"><div class="local-badge"><span class="dot"></span>Your Mac, your workspace</div>Episodes save to SQLite.<br>Keep the app open while uploading.</div></aside><main class="main"><header class="topbar"><span>Workspace <span style="color:#b4bbad"> / </span> ${state.screen === "editor" ? "Episode editor" : state.screen === "settings" ? "Settings" : state.screen === "shorts" ? "Shorts" : "Episodes"}</span><div><span id="save-indicator">${icon("check")} Saved to SQLite</span><span class="avatar">RO</span></div></header><div class="content">${credentialStorage.locked ? '<section class="card"><h2>Credential vault locked</h2><p>Background work is paused. Create or unlock your encrypted credential file in Settings.</p><button data-action="open-vault-prompt">Unlock credentials</button></section>' : ""}${content}</div></main></div>${vaultPromptOpen ? vaultDialog() : state.modal ? modal() : ""}`;
 }
 function filteredEpisodes() {
   return state.episodes
@@ -602,7 +655,7 @@ function settingsScreen() {
     )
     .join(
       "",
-    )}<section class="card"><h2>Sync diagnostics</h2><p>Export recent sync stages and provider status checks to investigate stalled operations. Credentials and raw provider responses are excluded.</p><button data-action="export-diagnostics">Export sync diagnostics</button></section><section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
+    )}<section class="card"><h2>Sync diagnostics</h2><p>Export recent episode and Shorts sync stages, discovery decisions, and provider status checks to investigate stalled operations. Credentials and raw provider responses are excluded.</p><button data-action="export-diagnostics">Export sync diagnostics</button></section><section class="card"><h2>Workspace backup</h2><p>Export episode metadata, file references, remote IDs, and series configuration. Credentials and upload session URLs are excluded.</p><button data-action="export">Export workspace</button></section>`;
 }
 function vaultPasswordForm(id: string) {
   return `<form id="${id}"><label class="field"><span>Vault password</span><input type="password" name="vaultPassword" autocomplete="${credentialStorage.encryptedFile ? "current-password" : "new-password"}" required autofocus></label>${credentialStorage.encryptedFile ? "" : '<label class="field"><span>Confirm password</span><input type="password" name="vaultConfirm" autocomplete="new-password" required></label><p>Enter service credentials or reconnect after creating the file.</p>'}<p class="vault-error danger-text" role="alert">${esc(vaultError)}</p><button type="submit" ${vaultBusy ? "disabled" : ""}>${vaultBusy ? "Unlocking…" : credentialStorage.encryptedFile ? "Unlock vault" : "Create encrypted vault"}</button></form>`;
@@ -677,7 +730,9 @@ function render() {
       ? editor()
       : state.screen === "settings"
         ? settingsScreen()
-        : dashboard(),
+        : state.screen === "shorts"
+          ? shortsScreen()
+          : dashboard(),
   );
   if (state.screen === "episodes") updateEpisodeResults();
   else restoreThumbnails();
@@ -834,7 +889,35 @@ root.addEventListener("click", async (event) => {
       state.active = id!;
       state.screen = "editor";
       render();
-    } else if (action === "episodes" || action === "settings") {
+    } else if (action === "sync-shorts") {
+      await invoke("sync_shorts");
+      await refreshShorts();
+      notify("Shorts sync requested.");
+    } else if (
+      [
+        "reveal-short",
+        "process-short",
+        "retry-short",
+        "retry-ingestion",
+      ].includes(action ?? "")
+    ) {
+      await invoke("update_short", {
+        id,
+        action:
+          action === "reveal-short"
+            ? "reveal"
+            : action === "process-short"
+              ? "processed"
+              : action === "retry-ingestion"
+                ? "retry-ingestion"
+                : "retry",
+      });
+      await refreshShorts();
+    } else if (
+      action === "episodes" ||
+      action === "settings" ||
+      action === "shorts"
+    ) {
       await pendingSaves;
       state.screen = action;
       state.filter = "all";
@@ -848,6 +931,7 @@ root.addEventListener("click", async (event) => {
       }
       render();
       if (action === "settings") await updateCredentialStatus();
+      if (action === "shorts") await refreshShorts();
     } else if (action === "filter") {
       state.screen = "episodes";
       state.filter = id!;
@@ -1316,6 +1400,10 @@ async function boot() {
     invoke<EpisodeView[]>("list_episodes"),
     invoke<Settings>("get_settings"),
   ]);
+  await listen("shorts-changed", () => {
+    void refreshShorts().catch((error) => notify(String(error)));
+  });
+  await refreshShorts();
   SERIES = state.settings.series;
   vaultPromptOpen = credentialStorage.locked;
   for (const type of ["enter", "over", "drop", "leave"] as const) {

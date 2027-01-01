@@ -920,3 +920,29 @@ td {
   flex-basis: 100%;
   text-align: center;
 }
+
+.shorts-indicator {
+  margin-left: auto;
+  background: #bc3030;
+  color: white;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 12px;
+  font-size: 12px;
+  text-align: center;
+}
+.shorts-indicator[hidden] {
+  display: none;
+}
+.short-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 16px;
+}
+.short-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
