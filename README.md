@@ -132,5 +132,6 @@ videos. Already discovered IDs retain their download and ingestion checkpoints.
 
 Videos waiting for dimensions appear with their title, publication date, and an
 **Ignore** button. Ignore records a persistent manual confirmation that the video
-is not a Short and does not request another discovery pass. Those videos appear
-under **Manually confirmed not Shorts** and are skipped by future discovery.
+is not a Short and does not request another discovery pass. Ignored videos and their metadata
+warnings disappear from the CMS; their IDs remain saved and are skipped by future
+discovery.

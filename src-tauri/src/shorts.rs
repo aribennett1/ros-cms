@@ -152,21 +152,51 @@ pub fn changed(state: &AppState) {
 }
 #[tauri::command]
 pub fn list_shorts(state: State<'_, Arc<AppState>>) -> Result<ShortsView> {
-    Ok(ShortsView {
-        items: state
-            .db
-            .shorts()?
-            .into_iter()
-            .filter(|s| s.processed_at.is_none())
-            .collect(),
-        last_checked: state.db.shorts_meta("last_checked")?,
-        last_error: state.db.shorts_meta("error")?.filter(|s| !s.is_empty()),
-        syncing: state
+    shorts_view(
+        &state.db,
+        state
             .shorts_polling
             .load(std::sync::atomic::Ordering::Relaxed),
-        progress: state.db.shorts_meta("progress")?,
+    )
+}
+fn shorts_view(db: &Database, syncing: bool) -> Result<ShortsView> {
+    let items: Vec<_> = db
+        .shorts()?
+        .into_iter()
+        .filter(|s| s.processed_at.is_none() && s.status != "ignored")
+        .collect();
+    let mut last_error = db.shorts_meta("error")?.filter(|s| !s.is_empty());
+    let mut progress = db.shorts_meta("progress")?;
+    // A saved poll warning may predate a manual ignore, including after restart.
+    // Reconcile it with unresolved records without making any YouTube requests.
+    if last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("video(s) need metadata before discovery can finish."))
+    {
+        let pending: Vec<_> = items
+            .iter()
+            .filter(|s| s.status == "metadata_pending")
+            .collect();
+        last_error = pending
+            .first()
+            .map(|first| metadata_warning(pending.len(), first.last_error.as_deref()));
+        if last_error.is_none()
+            && progress
+                .as_deref()
+                .is_some_and(|p| p.starts_with("Sync needs attention."))
+        {
+            progress = None;
+        }
+    }
+    Ok(ShortsView {
+        items,
+        last_checked: db.shorts_meta("last_checked")?,
+        last_error,
+        syncing,
+        progress,
     })
 }
+
 #[tauri::command]
 pub fn sync_shorts(state: State<'_, Arc<AppState>>) -> Result<()> {
     let ready = crate::auth::ready();
@@ -281,6 +311,9 @@ async fn poll(state: &AppState) -> Result<()> {
     let report = google::discover_shorts(state, since, started).await?;
     finish_discovery(&state.db, started, &report)
 }
+fn metadata_warning(count: usize, first_error: Option<&str>) -> String {
+    format!("{count} video(s) need metadata before discovery can finish. {} Other qualifying videos continue importing into Torah Anytime; the checkpoint is retained for retry.", first_error.unwrap_or("Check Shorts diagnostics for details."))
+}
 fn finish_discovery(
     db: &Database,
     started: DateTime<Utc>,
@@ -296,7 +329,10 @@ fn finish_discovery(
         serde_json::to_value(report).unwrap_or_default(),
     );
     if report.deferred > 0 {
-        return Err(format!("{} video(s) need metadata before discovery can finish. {} Other qualifying videos continue importing into Torah Anytime; the checkpoint is retained for retry.", report.deferred, report.first_error.as_deref().unwrap_or("Check Shorts diagnostics for details.")));
+        return Err(metadata_warning(
+            report.deferred,
+            report.first_error.as_deref(),
+        ));
     }
     db.set_shorts_meta(
         "progress",
@@ -459,6 +495,51 @@ async fn imports(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ignore_hides_records_and_stale_warnings_without_requesting_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let db = Database::open(&path).unwrap();
+        for id in ["first", "second"] {
+            db.save_discovery_short(&Short {
+                id: id.into(),
+                title: id.into(),
+                status: "metadata_pending".into(),
+                last_error: Some(format!("{id}: dimensions unavailable")),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.set_shorts_meta(
+            "error",
+            &metadata_warning(2, Some("first: dimensions unavailable")),
+        )
+        .unwrap();
+        db.set_shorts_meta("progress", "Sync needs attention. See the error below.")
+            .unwrap();
+        db.ignore_short("first").unwrap();
+        let view = shorts_view(&db, false).unwrap();
+        assert_eq!(view.items.len(), 1);
+        assert!(!view.last_error.as_ref().unwrap().contains("first:"));
+        assert!(view.last_error.unwrap().contains("second:"));
+        db.ignore_short("second").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let view = shorts_view(&db, false).unwrap();
+        assert!(view.items.is_empty());
+        assert!(view.last_error.is_none());
+        assert!(view.progress.is_none());
+        assert_eq!(db.shorts().unwrap().len(), 2);
+        assert!(db.shorts_meta("last_requested").unwrap().is_none());
+        assert!(db.shorts_meta("last_checked").unwrap().is_none());
+        // Unrelated failures must remain visible.
+        db.set_shorts_meta("error", "Network request failed")
+            .unwrap();
+        assert_eq!(
+            shorts_view(&db, false).unwrap().last_error.as_deref(),
+            Some("Network request failed")
+        );
+    }
     #[test]
     fn direct_import_needs_no_local_copy_and_processed_records_remain_known() {
         let dir = tempfile::tempdir().unwrap();

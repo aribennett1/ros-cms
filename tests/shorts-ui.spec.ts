@@ -259,7 +259,7 @@ test("an empty in-progress scan shows its progress instead of appearing idle", a
   await expect(page.getByRole("button", { name: "Sync now" })).toBeDisabled();
 });
 
-test("ignoring metadata marks a video not a Short without requesting sync", async ({
+test("ignoring metadata hides the video without requesting sync", async ({
   page,
 }) => {
   await fixture(page);
@@ -267,8 +267,10 @@ test("ignoring metadata marks a video not a Short without requesting sync", asyn
   await page.getByRole("button", { name: "Ignore", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Manually confirmed not Shorts" }),
-  ).toBeVisible();
-  await expect(page.getByRole("listitem")).toContainText("Unresolved video");
+  ).toHaveCount(0);
+  await expect(page.getByText("Unresolved video", { exact: true })).toHaveCount(
+    0,
+  );
   await expect(
     page.getByRole("button", { name: "Ignore", exact: true }),
   ).toHaveCount(0);
