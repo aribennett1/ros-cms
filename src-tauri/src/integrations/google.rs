@@ -1755,12 +1755,18 @@ fn classify_short(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or("YouTube video has no identifier")?;
+    let title = v["snippet"]["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Untitled video");
+    let published_at = v["snippet"]["publishedAt"]
+        .as_str()
+        .unwrap_or("unknown date");
+    let label = format!("YouTube video {id} — {title} (published {published_at})");
     let stream = v["fileDetails"]["videoStreams"]
         .as_array()
         .and_then(|v| v.first())
-        .ok_or_else(|| {
-            format!("YouTube video {id}: original video stream metadata is unavailable.")
-        })?;
+        .ok_or_else(|| format!("{label}: original video stream metadata is unavailable."))?;
     if stream["widthPixels"]
         .as_u64()
         .is_none_or(|n| n == 0 || n > u32::MAX as u64)
@@ -1768,10 +1774,22 @@ fn classify_short(
             .as_u64()
             .is_none_or(|n| n == 0 || n > u32::MAX as u64)
     {
-        return Err(format!("YouTube video {id}: original width/height is missing or invalid (width={}, height={}).", stream["widthPixels"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "missing".into()), stream["heightPixels"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "missing".into())));
+        return Err(format!(
+            "{label}: original width/height is missing or invalid (width={}, height={}).",
+            stream["widthPixels"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "missing".into()),
+            stream["heightPixels"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "missing".into())
+        ));
     }
     if stream_rotation(stream).is_none() {
-        return Err(format!("YouTube video {id}: rotation is unsupported; see video_classified in sync diagnostics."));
+        return Err(format!(
+            "{label}: rotation is unsupported; see video_classified in sync diagnostics."
+        ));
     }
     Ok(
         vertical_dimensions(stream).map(|(width, height)| crate::shorts::Short {
@@ -1808,7 +1826,8 @@ pub(crate) struct ShortsDiscovery {
 /// thumbnail maps, descriptions, or original filenames enter diagnostics.
 fn short_metadata_diagnostic(video: &Value) -> Value {
     let stream = &video["fileDetails"]["videoStreams"][0];
-    json!({"publishedAt":video["snippet"]["publishedAt"].as_str(),
+    json!({"title":video["snippet"]["title"].as_str(),
+        "publishedAt":video["snippet"]["publishedAt"].as_str(),
         "privacyStatus":video["status"]["privacyStatus"].as_str(),
         "fileDetailsPresent":video["fileDetails"].is_object(),
         "videoStreamCount":video["fileDetails"]["videoStreams"].as_array().map(Vec::len),
@@ -1830,11 +1849,20 @@ fn collect_short_batch(
 ) -> Result<()> {
     for video in videos {
         let id = video["id"].as_str();
+        // Re-read manual decisions because the user can ignore during a request.
+        if db
+            .shorts()?
+            .iter()
+            .any(|s| Some(s.id.as_str()) == id && s.status == "ignored")
+        {
+            report.already_known += 1;
+            continue;
+        }
         let mut details = short_metadata_diagnostic(video);
         match classify_short(video, channel, since, until) {
             Ok(Some(short)) => {
                 if known.insert(short.id.clone()) {
-                    db.save_short(&short, true)?;
+                    db.save_discovery_short(&short)?;
                     report.vertical += 1;
                     details["decision"] = json!("vertical");
                 } else {
@@ -1843,6 +1871,9 @@ fn collect_short_batch(
                 }
             }
             Ok(None) => {
+                if let Some(id) = id {
+                    db.remove_unresolved_short(id)?;
+                }
                 report.excluded += 1;
                 details["decision"] = json!(if !recent_public_short(video, since, until) {
                     "not_public_or_outside_window"
@@ -1851,6 +1882,22 @@ fn collect_short_batch(
                 });
             }
             Err(error) => {
+                if let Some(id) = id {
+                    db.save_discovery_short(&crate::shorts::Short {
+                        id: id.into(),
+                        title: video["snippet"]["title"]
+                            .as_str()
+                            .unwrap_or("Untitled video")
+                            .into(),
+                        published_at: video["snippet"]["publishedAt"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .into(),
+                        status: "metadata_pending".into(),
+                        last_error: Some(error.clone()),
+                        ..Default::default()
+                    })?;
+                }
                 report.deferred += 1;
                 if report.first_error.is_none() {
                     report.first_error = Some(error.clone());
@@ -1918,8 +1965,13 @@ pub(crate) async fn discover_shorts(
         .ok_or("YouTube uploads playlist unavailable")?;
     let mut page = String::new();
     let mut report = ShortsDiscovery::default();
-    let mut known: std::collections::HashSet<String> =
-        state.db.shorts()?.into_iter().map(|s| s.id).collect();
+    let mut known: std::collections::HashSet<String> = state
+        .db
+        .shorts()?
+        .into_iter()
+        .filter(|s| s.status != "metadata_pending")
+        .map(|s| s.id)
+        .collect();
     loop {
         let playlist = shorts_get(
             state,
@@ -2074,9 +2126,9 @@ mod shorts_discovery_tests {
         assert_eq!(report.vertical, 1);
         assert_eq!(report.deferred, 1);
         assert!(report.first_error.as_ref().unwrap().contains("video bad"));
-        assert_eq!(db.shorts().unwrap().len(), 1);
+        assert_eq!(db.shorts().unwrap().len(), 2);
         collect_short_batch(&db, &[valid], "owner", since, now, &mut known, &mut report).unwrap();
-        assert_eq!(db.shorts().unwrap().len(), 1);
+        assert_eq!(db.shorts().unwrap().len(), 2);
         let export = db.sync_diagnostics().unwrap();
         assert_eq!(
             export["events"][0]["details"]["status"]["decision"],
@@ -2094,6 +2146,83 @@ mod shorts_discovery_tests {
         ] {
             assert!(!export.to_string().contains(secret));
         }
+    }
+    #[test]
+    fn unresolved_videos_recover_or_remain_ignored_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let db = crate::storage::Database::open(&path).unwrap();
+        let now = Utc::now();
+        let since = now - chrono::Duration::days(7);
+        let mut video = json!({"id":"blocked","snippet":{"channelId":"owner","title":"Waiting video","publishedAt":now.to_rfc3339()},"status":{"privacyStatus":"public"}});
+        let mut report = ShortsDiscovery::default();
+        collect_short_batch(
+            &db,
+            &[video.clone()],
+            "owner",
+            since,
+            now,
+            &mut Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(db.shorts().unwrap()[0].status, "metadata_pending");
+        assert_eq!(report.deferred, 1);
+        db.ignore_short("blocked").unwrap();
+        drop(db);
+        let db = crate::storage::Database::open(&path).unwrap();
+        let mut report = ShortsDiscovery::default();
+        collect_short_batch(
+            &db,
+            &[video.clone()],
+            "owner",
+            since,
+            now,
+            &mut Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.deferred, 0);
+        assert_eq!(db.shorts().unwrap()[0].status, "ignored");
+        // Even a late discovery write cannot overwrite the manual decision.
+        db.save_discovery_short(&crate::shorts::Short {
+            id: "blocked".into(),
+            status: "metadata_pending".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db.shorts().unwrap()[0].status, "ignored");
+        video["id"] = json!("recovering");
+        collect_short_batch(
+            &db,
+            &[video.clone()],
+            "owner",
+            since,
+            now,
+            &mut Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        video["fileDetails"] = json!({"videoStreams":[{"widthPixels":720,"heightPixels":1280}]});
+        collect_short_batch(
+            &db,
+            &[video],
+            "owner",
+            since,
+            now,
+            &mut Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        let recovered = db
+            .shorts()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "recovering")
+            .unwrap();
+        assert_eq!(recovered.status, "pending");
+        assert_eq!(recovered.width, 720);
+        assert!(db.ignore_short("recovering").is_err());
     }
     #[test]
     fn discovery_filters_publication_time_privacy_and_owner_and_requires_metadata() {
@@ -2121,7 +2250,10 @@ mod shorts_discovery_tests {
         assert!(classify_short(&original, "another-owner", since, until).is_err());
         let mut missing = original.clone();
         missing["fileDetails"] = Value::Null;
-        assert!(classify_short(&missing, "owner", since, until).is_err());
+        let error = classify_short(&missing, "owner", since, until).unwrap_err();
+        assert!(error.contains("video-id"));
+        assert!(error.contains("No hashtag required"));
+        assert!(error.contains("published 2026-12-31T20:00:00+00:00"));
         // After extended downtime, the last successful poll is the lower bound.
         let mut older = original;
         older["snippet"]["publishedAt"] = json!((until - chrono::Duration::days(25)).to_rfc3339());

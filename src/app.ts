@@ -74,11 +74,11 @@ let shorts: ShortsView = {
   lastError: null,
   syncing: false,
   progress: null,
-  directory: "~/Downloads/ROS Shorts/",
 };
 function shortsCount() {
-  return shorts.items.filter((s) => s.status === "downloaded" && !s.processedAt)
-    .length;
+  return shorts.items.filter(
+    (s) => ["downloaded", "imported"].includes(s.status) && !s.processedAt,
+  ).length;
 }
 function shortsIndicator() {
   const count = shortsCount();
@@ -114,11 +114,17 @@ function ingestionLabel(status: string) {
   );
 }
 function shortsScreen() {
-  return `<div class="eyebrow">Automatic downloads</div><div class="heading"><div><h1>Shorts</h1><p class="subtitle">Last checked ${shorts.lastChecked ? esc(new Date(shorts.lastChecked).toLocaleString()) : "never"}${shorts.syncing ? " · Syncing…" : ""}</p></div><button class="primary" data-action="sync-shorts" ${shorts.syncing ? "disabled" : ""}>Sync now</button></div>
+  const visible = shorts.items.filter(
+    (s) => !s.processedAt && !["ignored", "removed"].includes(s.status),
+  );
+  const ignored = shorts.items.filter(
+    (s) => !s.processedAt && s.status === "ignored",
+  );
+  return `<div class="eyebrow">Automatic imports</div><div class="heading"><div><h1>Shorts</h1><p class="subtitle">Last checked ${shorts.lastChecked ? esc(new Date(shorts.lastChecked).toLocaleString()) : "never"}${shorts.syncing ? " · Syncing…" : ""}</p></div><button class="primary" data-action="sync-shorts" ${shorts.syncing ? "disabled" : ""}>Sync now</button></div>
   ${shorts.lastError ? `<section class="card" role="alert">${esc(shorts.lastError)}</section>` : ""}
   ${shorts.progress ? `<p id="shorts-progress" class="subtitle" role="status" aria-live="polite">${esc(shorts.progress)}</p>` : ""}
-  <p>${esc(shorts.directory)}</p>
-  ${shorts.items.length ? shorts.items.map((s) => `<section class="card short-card"><div><h2>${esc(s.title)}</h2><p>720p · MP4 · ${esc(s.status)}${s.processedAt ? " · Processed" : ""}</p><small>${esc(new Date(s.publishedAt).toLocaleString())}</small>${s.lastError ? `<p role="alert">${esc(s.lastError)}</p>` : ""}${s.status === "downloaded" ? `<p>${esc(ingestionLabel(s.ingestion.status))}</p>${s.ingestion.error ? `<p role="alert">${esc(s.ingestion.error)}</p>` : ""}` : ""}</div><div class="short-actions">${s.status === "downloaded" ? `<button data-action="reveal-short" data-id="${esc(s.id)}">Show in Finder</button>${["failed", "review"].includes(s.ingestion.status) ? `<button data-action="retry-ingestion" data-id="${esc(s.id)}">${s.ingestion.status === "review" ? "Recheck upload" : "Retry Torah Anytime upload"}</button>` : ""}${!s.processedAt ? `<button data-action="process-short" data-id="${esc(s.id)}">Mark processed</button>` : ""}` : s.status === "failed" ? `<button data-action="retry-short" data-id="${esc(s.id)}">Retry download</button>` : ""}</div></section>`).join("") : `<section class="card"><h2>${shorts.syncing ? "Checking YouTube uploads…" : shorts.lastError ? "Shorts sync needs attention" : "No Shorts discovered yet"}</h2><p>Public vertical videos are checked automatically every 15 minutes while the app is running, then downloaded and imported into the Torah Anytime upload bucket. Nothing is submitted. The first check covers the past seven days.</p></section>`}`;
+  ${visible.length ? visible.map((s) => `<section class="card short-card"><div><h2>${esc(s.title)}</h2><p>${s.status === "metadata_pending" ? "Waiting for metadata" : esc(ingestionLabel(s.ingestion.status))}</p><small>${esc(new Date(s.publishedAt).toLocaleString())}</small>${s.status === "metadata_pending" && s.lastError ? `<p role="alert">${esc(s.lastError)}</p>` : ""}${s.ingestion.error ? `<p role="alert">${esc(s.ingestion.error)}</p>` : ""}</div><div class="short-actions">${s.status === "metadata_pending" ? `<button data-action="ignore-short" data-id="${esc(s.id)}">Ignore</button><small>Confirm this video is not a Short.</small>` : `${s.localPath && s.status === "downloaded" ? `<button data-action="reveal-short" data-id="${esc(s.id)}">Show in Finder</button>` : ""}${["failed", "review"].includes(s.ingestion.status) ? `<button data-action="retry-ingestion" data-id="${esc(s.id)}">${s.ingestion.status === "review" ? "Recheck upload" : "Retry Torah Anytime upload"}</button>` : ""}${["downloaded", "imported"].includes(s.status) ? `<button data-action="process-short" data-id="${esc(s.id)}">Mark processed</button>` : ""}`}</div></section>`).join("") : `<section class="card"><h2>${shorts.syncing ? "Checking YouTube uploads…" : shorts.lastError ? "Shorts sync needs attention" : "No Shorts to process"}</h2><p>Public vertical videos are checked automatically every 15 minutes while the app is running and imported directly into the Torah Anytime upload bucket. Videos are not downloaded to this Mac. Nothing is submitted. The first check covers the past seven days.</p></section>`}
+  ${ignored.length ? `<section class="card"><h2>Manually confirmed not Shorts</h2><ul>${ignored.map((s) => `<li>${esc(s.title)} · ${esc(new Date(s.publishedAt).toLocaleString())}</li>`).join("")}</ul></section>` : ""}`;
 }
 let SERIES: Settings["series"];
 const durationKeys = new Map<string, string>();
@@ -895,22 +901,22 @@ root.addEventListener("click", async (event) => {
       notify("Shorts sync requested.");
     } else if (
       [
+        "ignore-short",
         "reveal-short",
         "process-short",
-        "retry-short",
         "retry-ingestion",
       ].includes(action ?? "")
     ) {
       await invoke("update_short", {
         id,
         action:
-          action === "reveal-short"
-            ? "reveal"
-            : action === "process-short"
-              ? "processed"
-              : action === "retry-ingestion"
-                ? "retry-ingestion"
-                : "retry",
+          action === "ignore-short"
+            ? "ignore"
+            : action === "reveal-short"
+              ? "reveal"
+              : action === "process-short"
+                ? "processed"
+                : "retry-ingestion",
       });
       await refreshShorts();
     } else if (

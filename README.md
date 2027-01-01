@@ -87,44 +87,38 @@ first check covers the previous seven days; later checks resume from the last
 successful discovery, including after extended downtime. YouTube owner access is
 required for original video dimensions and rotation metadata.
 
-Shorts download automatically at 720p into `~/Downloads/ROS Shorts/`, retaining
-DownloadAll's descriptive filename with a YouTube ID suffix to prevent name
-collisions. Transfers use hidden temporary files, verify the MP4 container before
-publication, and recover completed files after an interrupted database checkpoint.
-No thumbnails, transcoding, or additional media tools are needed for Shorts.
+Shorts automatically import at 720p into the existing Torah Anytime **upload
+bucket**, using the saved Torah Anytime credentials and a fresh DownloadAll URL
+through the existing URL-fetch ingestion endpoint. Torah Anytime fetches the
+video directly; no video is downloaded to the Mac or staged in Google Drive.
+Existing local copies from earlier versions are left untouched.
 
-After downloading, Shorts automatically import into the existing Torah Anytime
-**upload bucket**, using the saved Torah Anytime credentials and a fresh
-DownloadAll URL through the existing URL-fetch ingestion endpoint. Shorts never
-create a lecture, submit metadata, or call the publish endpoint. Upload IDs and
-request checkpoints are stored separately from episode jobs; retries reconcile
-accepted or uncertain requests before any new import. **Retry Torah Anytime
-upload** retries a failed ingestion without downloading the local MP4 again;
-**Recheck upload** only reconciles an uncertain prior request.
+Shorts never create a lecture, submit metadata, or call the publish endpoint.
+Upload IDs and request checkpoints are stored separately from episode jobs;
+retries reconcile accepted or uncertain requests before any new import.
+**Retry Torah Anytime upload** retries a failed ingestion; **Recheck upload**
+reconciles an uncertain prior request.
 
-Downloaded, unprocessed Shorts produce a red sidebar indicator and a native
-macOS Dock count, including while minimized or unfocused. Opening Shorts does not
-clear notifications. Use **Show in Finder**, **Retry download**, and **Mark
-processed** as needed; only manual acknowledgment clears the notification count.
-The credential vault must be unlocked for discovery, downloads, and ingestion.
-Quitting the app stops background work; minimizing it allows work to continue.
+Imported, unprocessed Shorts produce a red sidebar indicator and a native macOS
+Dock count, including while minimized or unfocused. Opening Shorts does not clear
+notifications. **Mark processed** hides the video from the CMS and clears its
+notification, while retaining its ID and import checkpoint across restarts so it
+cannot be rediscovered or imported again. Previously downloaded Shorts still offer
+**Show in Finder** until processed.
 
-The DownloadAll resolver and complete MP4 transfer were live-verified with the
-user-provided Short on December 31, 2026. Torah Anytime's acceptance of DownloadAll
-tunnel URLs still needs live verification with an unlocked account; mocked tests
-cover import completion, restart recovery, and duplicate prevention. Native Dock
-appearance while minimized also requires a running desktop-app check.
-
-Run `cargo test --manifest-path src-tauri/Cargo.toml live_downloadall_transfer -- --ignored --nocapture`
-to repeat the network transfer smoke test. It downloads the user-provided example
-into a temporary directory and removes it after verification.
+The credential vault must be unlocked for discovery and ingestion. Quitting the
+app stops background work; minimizing it allows work to continue. Torah Anytime's
+acceptance of DownloadAll tunnel URLs still needs live verification with an
+unlocked account; mocked tests cover import completion, restart recovery, and
+duplicate prevention. Native Dock appearance while minimized also requires a
+running desktop-app check.
 
 Shorts diagnostics are included in **Settings → Export sync diagnostics** (format
 version 3). The export contains a `shorts` snapshot with poll boundaries, request
 and completion times, progress, counts, saved download/ingestion checkpoints, and
 errors. Events with `operation: "shorts"` trace manual sync requests, vault pauses,
 YouTube requests and playlist pages, each candidate's original dimensions and
-rotation, classification decisions, DownloadAll resolution and transfers, Torah
+rotation, classification decisions, DownloadAll URL resolution, Torah
 Anytime ingestion, and notification updates. Credentials, signed media links,
 local file paths, descriptions, and raw provider responses are excluded from the
 Shorts diagnostics.
@@ -135,3 +129,8 @@ check. Healthy qualifying videos are saved immediately even if another candidate
 has incomplete metadata or a later request fails. The successful-poll checkpoint
 stays in place until unresolved metadata recovers, so retries cannot skip those
 videos. Already discovered IDs retain their download and ingestion checkpoints.
+
+Videos waiting for dimensions appear with their title, publication date, and an
+**Ignore** button. Ignore records a persistent manual confirmation that the video
+is not a Short and does not request another discovery pass. Those videos appear
+under **Manually confirmed not Shorts** and are skipped by future discovery.

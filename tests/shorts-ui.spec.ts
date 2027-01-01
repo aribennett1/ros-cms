@@ -18,13 +18,13 @@ async function fixture(page, unavailable = false) {
       items: [
         {
           id: "ready",
-          title: "A downloaded Short",
+          title: "An imported Short",
           publishedAt: "2026-12-31T15:00:00Z",
           width: 720,
           height: 1280,
-          status: "downloaded",
-          localPath: "/Downloads/ROS Shorts/ready.mp4",
-          downloadedAt: "now",
+          status: "imported",
+          localPath: null,
+          downloadedAt: null,
           processedAt: null,
           lastError: null,
           ingestion,
@@ -39,8 +39,12 @@ async function fixture(page, unavailable = false) {
           localPath: null,
           downloadedAt: null,
           processedAt: null,
-          lastError: "Transfer interrupted",
-          ingestion: { ...ingestion, status: "pending" },
+          lastError: null,
+          ingestion: {
+            ...ingestion,
+            status: "failed",
+            error: "Import interrupted",
+          },
         },
         {
           id: "upload-failed",
@@ -59,12 +63,24 @@ async function fixture(page, unavailable = false) {
             error: "Sign in to Torah Anytime",
           },
         },
+        {
+          id: "metadata-pending",
+          title: "Unresolved video",
+          publishedAt: "2026-12-31T12:00:00Z",
+          width: 0,
+          height: 0,
+          status: "metadata_pending",
+          localPath: null,
+          downloadedAt: null,
+          processedAt: null,
+          lastError: "Dimensions unavailable",
+          ingestion: { ...ingestion, status: "" },
+        },
       ],
       lastChecked: "2026-12-31T16:00:00Z",
       lastError: null,
       syncing: false,
       progress: null,
-      directory: "/Users/fixture/Downloads/ROS Shorts/",
     };
     const series = Object.fromEntries(
       ["main", "parsha", "qa"].map((id) => [
@@ -83,8 +99,10 @@ async function fixture(page, unavailable = false) {
         for (const callback of listeners.get("shorts-changed") ?? [])
           handlers.get(callback)?.({ event: "shorts-changed", payload: null });
       },
-      __emitShortDownload: () => {
-        shorts.items[1].status = "downloaded";
+      __emitShortImport: () => {
+        shorts.items[1].status = "imported";
+        shorts.items[1].ingestion.status = "ingested";
+        shorts.items[1].ingestion.error = null;
         shorts.items[1].lastError = null;
         for (const callback of listeners.get("shorts-changed") ?? [])
           handlers.get(callback)?.({ event: "shorts-changed", payload: null });
@@ -118,8 +136,8 @@ async function fixture(page, unavailable = false) {
           if (command === "update_short") {
             const short = shorts.items.find((s) => s.id === args.id);
             if (args.action === "processed") short.processedAt = "now";
-            if (args.action === "retry") {
-              short.status = "pending";
+            if (args.action === "ignore") {
+              short.status = "ignored";
               short.lastError = null;
             }
             if (args.action === "retry-ingestion") {
@@ -152,8 +170,15 @@ test("opening Shorts preserves notifications; explicit acknowledgment clears the
     page.getByText("In Torah Anytime upload bucket", { exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: /submit/i })).toHaveCount(0);
-  await page.getByRole("button", { name: "Show in Finder" }).first().click();
-  await expect(indicator).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Show in Finder" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Retry download" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByText("Upload needs a retry", { exact: true }),
+  ).toHaveCount(0);
   await page
     .getByRole("button", { name: "Mark processed", exact: true })
     .click();
@@ -161,31 +186,28 @@ test("opening Shorts preserves notifications; explicit acknowledgment clears the
   await expect(
     page.getByRole("button", { name: "Mark processed", exact: true }),
   ).toHaveCount(0);
+  await expect(
+    page.getByText("An imported Short", { exact: true }),
+  ).toHaveCount(0);
+  await page.locator('[data-action="episodes"]').click();
+  await page.locator('[data-action="shorts"]').click();
+  await expect(
+    page.getByText("An imported Short", { exact: true }),
+  ).toHaveCount(0);
 });
 
-test("retries downloads and ingestion separately, and supports manual sync", async ({
-  page,
-}) => {
+test("retries direct ingestion and supports manual sync", async ({ page }) => {
   await fixture(page);
   await page.locator('[data-action="shorts"]').click();
   await page
-    .getByRole("button", { name: "Retry download", exact: true })
-    .click();
-  await expect(page.getByText("Transfer interrupted")).toHaveCount(0);
-  await page
     .getByRole("button", { name: "Retry Torah Anytime upload" })
     .click();
-  await expect(page.getByText("Sign in to Torah Anytime")).toHaveCount(0);
+  await expect(page.getByText("Import interrupted")).toHaveCount(0);
   await page.getByRole("button", { name: "Sync now" }).click();
   await expect(page.locator("#shorts-progress")).toContainText(
     "Sync requested",
   );
   const calls = await page.evaluate(() => window.__shortsCalls);
-  expect(
-    calls.some(
-      (c) => c.command === "update_short" && c.args.action === "retry",
-    ),
-  ).toBeTruthy();
   expect(
     calls.some(
       (c) =>
@@ -195,12 +217,12 @@ test("retries downloads and ingestion separately, and supports manual sync", asy
   expect(calls.some((c) => c.command === "sync_shorts")).toBeTruthy();
 });
 
-test("background download updates the sidebar while another screen is open", async ({
+test("background import updates the sidebar while another screen is open", async ({
   page,
 }) => {
   await fixture(page);
   await expect(page.locator("[data-shorts-count]")).toHaveText("1");
-  await page.evaluate(() => window.__emitShortDownload());
+  await page.evaluate(() => window.__emitShortImport());
   await expect(page.locator("[data-shorts-count]")).toHaveText("2");
   await expect(
     page.getByRole("heading", { name: "Shorts", exact: true }),
@@ -235,4 +257,26 @@ test("an empty in-progress scan shows its progress instead of appearing idle", a
     "Checked 50 uploads",
   );
   await expect(page.getByRole("button", { name: "Sync now" })).toBeDisabled();
+});
+
+test("ignoring metadata marks a video not a Short without requesting sync", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.locator('[data-action="shorts"]').click();
+  await page.getByRole("button", { name: "Ignore", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Manually confirmed not Shorts" }),
+  ).toBeVisible();
+  await expect(page.getByRole("listitem")).toContainText("Unresolved video");
+  await expect(
+    page.getByRole("button", { name: "Ignore", exact: true }),
+  ).toHaveCount(0);
+  const calls = await page.evaluate(() => window.__shortsCalls);
+  expect(
+    calls.some(
+      (c) => c.command === "update_short" && c.args.action === "ignore",
+    ),
+  ).toBeTruthy();
+  expect(calls.some((c) => c.command === "sync_shorts")).toBeFalsy();
 });

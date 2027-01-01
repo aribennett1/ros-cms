@@ -1,6 +1,6 @@
 use crate::{
     domain::Result,
-    integrations::{downloadall, google, torah_shorts},
+    integrations::{google, torah_shorts},
     storage::Database,
     AppState,
 };
@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 use ts_rs::TS;
 
@@ -38,7 +38,6 @@ pub struct ShortsView {
     pub last_error: Option<String>,
     pub syncing: bool,
     pub progress: Option<String>,
-    pub directory: String,
 }
 impl Database {
     pub fn shorts(&self) -> Result<Vec<Short>> {
@@ -73,11 +72,34 @@ impl Database {
         .map_err(|_| "Cannot save Short")?;
         Ok(())
     }
+    // Discovery may refresh unresolved records, but must preserve a manual ignore.
+    pub fn save_discovery_short(&self, short: &Short) -> Result<()> {
+        self.0.lock().map_err(|_| "Database lock failed")?.execute(
+            "INSERT INTO shorts(id,published_at,document) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET published_at=excluded.published_at,document=excluded.document WHERE json_extract(shorts.document,'$.status')='metadata_pending'",
+            params![short.id, short.published_at, serde_json::to_string(short).map_err(|_| "Invalid Short")?],
+        ).map_err(|_| "Cannot save discovered video")?;
+        Ok(())
+    }
+    pub fn ignore_short(&self, id: &str) -> Result<()> {
+        let count = self.0.lock().map_err(|_| "Database lock failed")?.execute(
+            "UPDATE shorts SET document=json_set(document,'$.status','ignored','$.lastError',NULL) WHERE id=?1 AND json_extract(document,'$.status')='metadata_pending'", [id],
+        ).map_err(|_| "Cannot ignore video")?;
+        if count == 0 {
+            return Err("Only a video waiting for metadata can be ignored".into());
+        }
+        Ok(())
+    }
+    pub fn remove_unresolved_short(&self, id: &str) -> Result<()> {
+        self.0.lock().map_err(|_| "Database lock failed")?.execute(
+            "DELETE FROM shorts WHERE id=?1 AND json_extract(document,'$.status')='metadata_pending'", [id],
+        ).map_err(|_| "Cannot remove unresolved video")?;
+        Ok(())
+    }
     pub fn mark_short_processed(&self, id: &str) -> Result<()> {
         let c = self.0.lock().map_err(|_| "Database lock failed")?;
-        let count = c.execute("UPDATE shorts SET document=json_set(document,'$.processedAt',?2) WHERE id=?1 AND json_extract(document,'$.status')='downloaded'", params![id, Utc::now().to_rfc3339()]).map_err(|_| "Cannot mark Short processed")?;
+        let count = c.execute("UPDATE shorts SET document=json_set(document,'$.processedAt',?2) WHERE id=?1 AND json_extract(document,'$.status') IN ('downloaded','imported')", params![id, Utc::now().to_rfc3339()]).map_err(|_| "Cannot mark Short processed")?;
         if count == 0 {
-            return Err("Only a downloaded Short can be marked processed".into());
+            return Err("Only an imported Short can be marked processed".into());
         }
         Ok(())
     }
@@ -96,18 +118,12 @@ impl Database {
         Ok(())
     }
 }
-pub fn directory(state: &AppState) -> Result<PathBuf> {
-    Ok(state
-        .handle
-        .path()
-        .download_dir()
-        .map_err(|_| "Downloads directory unavailable")?
-        .join("ROS Shorts"))
-}
 pub fn unread(items: &[Short]) -> i64 {
     items
         .iter()
-        .filter(|s| s.status == "downloaded" && s.processed_at.is_none())
+        .filter(|s| {
+            matches!(s.status.as_str(), "downloaded" | "imported") && s.processed_at.is_none()
+        })
         .count() as i64
 }
 pub fn changed(state: &AppState) {
@@ -137,14 +153,18 @@ pub fn changed(state: &AppState) {
 #[tauri::command]
 pub fn list_shorts(state: State<'_, Arc<AppState>>) -> Result<ShortsView> {
     Ok(ShortsView {
-        items: state.db.shorts()?,
+        items: state
+            .db
+            .shorts()?
+            .into_iter()
+            .filter(|s| s.processed_at.is_none())
+            .collect(),
         last_checked: state.db.shorts_meta("last_checked")?,
         last_error: state.db.shorts_meta("error")?.filter(|s| !s.is_empty()),
         syncing: state
             .shorts_polling
             .load(std::sync::atomic::Ordering::Relaxed),
         progress: state.db.shorts_meta("progress")?,
-        directory: directory(&state)?.to_string_lossy().into_owned(),
     })
 }
 #[tauri::command]
@@ -179,7 +199,15 @@ pub async fn update_short(
         .find(|s| s.id == id)
         .ok_or("Short not found")?;
     match action.as_str() {
-        "processed" if short.status == "downloaded" => {
+        "ignore" if short.status == "metadata_pending" => {
+            state.db.ignore_short(&id)?;
+            state
+                .db
+                .record_shorts(Some(&id), "manual_action", json!({"action":"ignore"}));
+            changed(&state);
+            return Ok(());
+        }
+        "processed" if matches!(short.status.as_str(), "downloaded" | "imported") => {
             state.db.mark_short_processed(&id)?;
             state
                 .db
@@ -187,13 +215,10 @@ pub async fn update_short(
             changed(&state);
             return Ok(());
         }
-        "retry" if short.status == "failed" => {
-            short.status = "pending".into();
-            short.last_error = None;
-        }
         "retry-ingestion"
-            if short.status == "downloaded"
-                && matches!(short.ingestion.status.as_str(), "failed" | "review") =>
+            if matches!(short.ingestion.status.as_str(), "failed" | "review")
+                && short.status != "metadata_pending"
+                && short.status != "ignored" =>
         {
             short.ingestion.status = "pending".into();
             short.ingestion.error = None;
@@ -271,7 +296,7 @@ fn finish_discovery(
         serde_json::to_value(report).unwrap_or_default(),
     );
     if report.deferred > 0 {
-        return Err(format!("{} video(s) need metadata before discovery can finish. {} Other qualifying videos continue downloading; the checkpoint is retained for retry.", report.deferred, report.first_error.as_deref().unwrap_or("Check Shorts diagnostics for details.")));
+        return Err(format!("{} video(s) need metadata before discovery can finish. {} Other qualifying videos continue importing into Torah Anytime; the checkpoint is retained for retry.", report.deferred, report.first_error.as_deref().unwrap_or("Check Shorts diagnostics for details.")));
     }
     db.set_shorts_meta(
         "progress",
@@ -284,47 +309,17 @@ fn finish_discovery(
     Ok(())
 }
 
-async fn downloads(state: &AppState) -> Result<bool> {
-    let mut worked = false;
-    for mut short in state.db.shorts()? {
-        if !crate::auth::ready() {
-            break;
-        }
-        if !matches!(short.status.as_str(), "pending" | "downloading") {
-            continue;
-        }
-        worked = true;
-        let started = tokio::time::Instant::now();
-        state.db.record_shorts(
-            Some(&short.id),
-            "download_started",
-            json!({"previousStatus":short.status,"hasSavedPath":short.local_path.is_some()}),
-        );
-        short.status = "downloading".into();
-        state.db.save_short(&short, false)?;
-        changed(state);
-        match downloadall::download(state, &mut short).await {
-            Ok(path) => {
-                short.status = "downloaded".into();
-                short.local_path = Some(path.to_string_lossy().into_owned());
-                short.downloaded_at = Some(Utc::now().to_rfc3339());
-                short.last_error = None;
-            }
-            Err(error) => {
-                short.status = "failed".into();
-                short.last_error = Some(error);
-            }
-        }
-        state.db.save_short(&short, false)?;
-        let bytes = short
-            .local_path
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .map(|m| m.len());
-        state.db.record_shorts(Some(&short.id), "download_finished", json!({"status":short.status,"error":short.last_error,"bytes":bytes,"durationMs":started.elapsed().as_millis() as u64}));
-        changed(state);
-    }
-    Ok(worked)
+fn ready_to_ingest(short: &Short, now: i64) -> bool {
+    short.processed_at.is_none()
+        && matches!(
+            short.status.as_str(),
+            "pending" | "downloading" | "failed" | "downloaded" | "imported"
+        )
+        && matches!(
+            short.ingestion.status.as_str(),
+            "" | "pending" | "importing"
+        )
+        && short.ingestion.next_attempt <= now
 }
 async fn ingestions(state: &AppState) -> Result<bool> {
     let mut worked = false;
@@ -332,20 +327,21 @@ async fn ingestions(state: &AppState) -> Result<bool> {
         if !crate::auth::ready() {
             break;
         }
-        if short.status != "downloaded"
-            || !matches!(
-                short.ingestion.status.as_str(),
-                "" | "pending" | "importing"
-            )
-            || short.ingestion.next_attempt > Utc::now().timestamp()
-        {
+        if !ready_to_ingest(&short, Utc::now().timestamp()) {
             continue;
         }
         worked = true;
+        short.last_error = None;
+        if matches!(short.status.as_str(), "downloading" | "failed") {
+            short.status = "pending".into();
+        }
         state.db.record_shorts(Some(&short.id), "ingestion_started", json!({"status":short.ingestion.status,"uploadId":short.ingestion.upload_id,"previousRequest":short.ingestion.requested_at.is_some()}));
         let result = torah_shorts::ingest(&state.torah, &state.db, &mut short).await;
         match result {
             Ok(true) => {
+                if short.status != "downloaded" {
+                    short.status = "imported".into();
+                }
                 short.ingestion.status = "ingested".into();
                 short.ingestion.error = None;
             }
@@ -368,8 +364,8 @@ async fn ingestions(state: &AppState) -> Result<bool> {
 pub async fn worker(state: Arc<AppState>) {
     state.db.record_shorts(None, "worker_started", json!({"vaultReady":crate::auth::ready(),"savedRecords":state.db.shorts().ok().map(|items| items.len()),"pollIntervalSeconds":900}));
     changed(&state);
-    // Discovery stays on schedule even during a slow MP4 transfer or remote import.
-    tokio::join!(polling(state.clone()), transfers(state));
+    // Discovery stays on schedule while Torah Anytime imports videos directly.
+    tokio::join!(polling(state.clone()), imports(state));
 }
 async fn polling(state: Arc<AppState>) {
     let mut next_poll = tokio::time::Instant::now();
@@ -423,7 +419,7 @@ async fn polling(state: Arc<AppState>) {
                 },
             );
             if result.is_err() {
-                let _ = state.db.set_shorts_meta("progress", "Sync needs attention. See the error below; qualifying videos already found will still download.");
+                let _ = state.db.set_shorts_meta("progress", "Sync needs attention. See the error below; qualifying videos already found will still import into Torah Anytime.");
             }
             state.db.record_shorts(None, "poll_finished", json!({"success":result.is_ok(),"error":result.as_ref().err(),"durationMs":started.elapsed().as_millis() as u64,"savedRecords":state.db.shorts().ok().map(|items| items.len())}));
             trigger = "scheduled";
@@ -439,25 +435,19 @@ async fn polling(state: Arc<AppState>) {
         }
     }
 }
-async fn transfers(state: Arc<AppState>) {
+async fn imports(state: Arc<AppState>) {
     loop {
-        let mut worked = false;
         if crate::auth::ready() {
-            for result in [downloads(&state).await, ingestions(&state).await] {
-                match result {
-                    Ok(changed) => worked |= changed,
-                    Err(error) => {
-                        worked = true;
-                        let _ = state.db.set_shorts_meta("error", &error);
-                        state.db.record_shorts(
-                            None,
-                            "transfer_worker_failed",
-                            json!({"error":error}),
-                        );
-                    }
+            let worked = match ingestions(&state).await {
+                Ok(changed) => changed,
+                Err(error) => {
+                    let _ = state.db.set_shorts_meta("error", &error);
+                    state
+                        .db
+                        .record_shorts(None, "import_worker_failed", json!({"error":error}));
+                    true
                 }
-            }
-
+            };
             if worked {
                 changed(&state);
             }
@@ -469,6 +459,49 @@ async fn transfers(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_import_needs_no_local_copy_and_processed_records_remain_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let db = Database::open(&path).unwrap();
+        let mut short = Short {
+            id: "direct".into(),
+            status: "pending".into(),
+            ..Default::default()
+        };
+        assert!(ready_to_ingest(&short, 0));
+        assert!(short.local_path.is_none());
+        for legacy in ["downloading", "failed", "downloaded"] {
+            short.status = legacy.into();
+            assert!(ready_to_ingest(&short, 0));
+        }
+        for excluded in ["metadata_pending", "ignored"] {
+            short.status = excluded.into();
+            assert!(!ready_to_ingest(&short, 0));
+        }
+        short.status = "imported".into();
+        short.ingestion.status = "ingested".into();
+        short.ingestion.upload_id = Some("42".into());
+        db.save_short(&short, true).unwrap();
+        assert_eq!(unread(&db.shorts().unwrap()), 1);
+        db.mark_short_processed(&short.id).unwrap();
+        // A stale worker write and later discovery must retain the acknowledgment.
+        db.save_short(&short, false).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        db.save_discovery_short(&Short {
+            id: "direct".into(),
+            status: "pending".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let saved = &db.shorts().unwrap()[0];
+        assert!(saved.processed_at.is_some());
+        assert!(!ready_to_ingest(saved, i64::MAX));
+        assert_eq!(saved.ingestion.upload_id.as_deref(), Some("42"));
+        assert_eq!(unread(std::slice::from_ref(saved)), 0);
+        assert!(saved.local_path.is_none());
+    }
     #[test]
     fn initial_window_is_seven_days_and_survives_failures_and_long_downtime() {
         let dir = tempfile::tempdir().unwrap();

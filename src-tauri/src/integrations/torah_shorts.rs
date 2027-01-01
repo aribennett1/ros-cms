@@ -159,7 +159,7 @@ pub async fn ingest(adapter: &TorahAnytime, db: &Database, short: &mut Short) ->
     let client = downloadall::client()?;
     let (source, _) = downloadall::resolve_logged(&client, db, &short.id).await?;
     // Use a fresh public DownloadAll tunnel with the existing URL-fetch ingestion
-    // endpoint, avoiding Drive staging and retaining the original MP4 on the Mac.
+    // endpoint. The Mac only resolves the URL; it never downloads the video.
     advance(adapter, db, short, Some(&source))
         .await?
         .ok_or_else(|| Failure::permanent("Short ingestion did not start"))
@@ -185,7 +185,7 @@ mod tests {
         let short = Short {
             id: "short-id".into(),
             title: "A Short".into(),
-            status: "downloaded".into(),
+            status: "pending".into(),
             ..Default::default()
         };
         db.save_short(&short, true).unwrap();
@@ -223,6 +223,8 @@ mod tests {
             Some(true)
         );
         assert!(resumed.ingestion.completed_at.is_some());
+        assert!(resumed.local_path.is_none());
+        assert!(resumed.downloaded_at.is_none());
         assert_eq!(
             advance(&adapter, &db, &mut resumed, None).await.unwrap(),
             Some(true)
